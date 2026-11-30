@@ -2,6 +2,9 @@ name: Commitment catcher
 trigger: on-save
 match: "{Daily,daily,Inbox,inbox,Meetings,meetings}/**/*.md"
 allow-write: true
+# Write straight into brain/ and inbox/ instead of onto a Git review branch.
+# Each run keeps a journal and can be undone.
+write-mode: zone
 write-cap: 5
 # Memory tools only: this recipe cannot write anywhere except
 # brain/commitments/, and every commitment it files is checked against the

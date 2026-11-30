@@ -301,6 +301,8 @@ fn create_capture(workspace: &Path, args: &Value) -> Result<Value, String> {
 
 fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
     let title = text(args, "title").ok_or("title: required")?;
+    // Inside a direct-write run, stamp the note with the run that filed it.
+    let origin = super::agent_zone::active_run_id(workspace);
     let created = memory::create_commitment(
         workspace,
         &memory::NewCommitment {
@@ -313,6 +315,7 @@ fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
             notes: text(args, "notes"),
             confidence: number(args, "confidence"),
             waiting: flag(args, "waiting"),
+            origin: origin.as_deref(),
         },
     )?;
     Ok(json!({
@@ -324,6 +327,7 @@ fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
 
 fn create_opportunity(workspace: &Path, args: &Value) -> Result<Value, String> {
     let title = text(args, "title").ok_or("title: required")?;
+    let origin = super::agent_zone::active_run_id(workspace);
     let created = memory::create_opportunity(
         workspace,
         &memory::NewOpportunity {
@@ -337,6 +341,7 @@ fn create_opportunity(workspace: &Path, args: &Value) -> Result<Value, String> {
             source: text(args, "source"),
             source_quote: text(args, "source_quote"),
             confidence: number(args, "confidence"),
+            origin: origin.as_deref(),
         },
     )?;
     Ok(json!({
@@ -473,6 +478,99 @@ mod tests {
         assert!(dispatch(&vault, "set_memory_status", &json!({ "path": "../x.md", "status": "done" }))
             .unwrap()
             .is_err());
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+    /// The whole agent-zone path through the dispatcher the model's tool
+    /// calls go through: fenced in, stamped, journalled, undone.
+    #[test]
+    fn a_zone_run_is_fenced_stamped_journalled_and_undone() {
+        use super::super::{agent_tools, agent_zone};
+
+        let vault = std::env::temp_dir().join(format!("prodigy-zone-dispatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Daily")).unwrap();
+        let daily = "I'll send Anna the deck by Friday.\n";
+        std::fs::write(vault.join("Daily/2026-12-01.md"), daily).unwrap();
+        let run_id = "20261201-000000-abcdef";
+        let run_dir = vault.join(".solomd").join("agent-runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        agent_zone::begin(&vault, run_id, &run_dir);
+
+        // The general write tool cannot touch the user's own note.
+        let err = agent_tools::dispatch_tool_inner(
+            &vault,
+            "write_note",
+            json!({ "path": "Daily/2026-12-01.md", "content": "overwritten", "allow_overwrite": true }),
+        )
+        .unwrap_err();
+        assert!(err.contains("brain/ and inbox/"), "{err}");
+        assert_eq!(std::fs::read_to_string(vault.join("Daily/2026-12-01.md")).unwrap(), daily);
+
+        // Inside the zone it works.
+        agent_tools::dispatch_tool_inner(
+            &vault,
+            "write_note",
+            json!({ "path": "brain/briefs/2026-12-01.md", "content": "# Brief\n" }),
+        )
+        .unwrap();
+
+        // A memory tool stamps the note with the run that filed it.
+        let made = agent_tools::dispatch_tool_inner(
+            &vault,
+            "create_commitment",
+            json!({
+                "title": "Send Anna the deck",
+                "source": "Daily/2026-12-01.md",
+                "source_quote": "I'll send Anna the deck by Friday."
+            }),
+        )
+        .unwrap();
+        let path = made["path"].as_str().unwrap().to_string();
+        let raw = std::fs::read_to_string(vault.join(&path)).unwrap();
+        assert!(raw.contains(&format!("origin: \"{run_id}\"")), "{raw}");
+        assert!(raw.contains("confirmed: false"), "{raw}");
+
+        agent_tools::dispatch_tool_inner(
+            &vault,
+            "set_memory_status",
+            json!({ "path": path, "status": "done" }),
+        )
+        .unwrap();
+
+        let written = agent_zone::end(&vault);
+        let actions: Vec<(&str, &str)> = written
+            .iter()
+            .map(|w| (w.tool.as_str(), w.action.as_str()))
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                ("write_note", "created"),
+                ("create_commitment", "created"),
+                ("set_memory_status", "modified"),
+            ]
+        );
+
+        let report = agent_zone::undo(&vault, &run_dir).unwrap();
+        assert_eq!(report.removed.len(), 2, "{report:?}");
+        assert_eq!(report.restored.len(), 1, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(!vault.join("brain/briefs/2026-12-01.md").exists());
+        assert!(!vault.join(&path).exists());
+        assert_eq!(std::fs::read_to_string(vault.join("Daily/2026-12-01.md")).unwrap(), daily);
+
+        // With no zone run active the general tool is not fenced, and notes
+        // are not stamped.
+        agent_tools::dispatch_tool_inner(
+            &vault,
+            "write_note",
+            json!({ "path": "notes/free.md", "content": "x" }),
+        )
+        .unwrap();
+        let plain = agent_tools::dispatch_tool_inner(&vault, "create_commitment", json!({ "title": "Unstamped" })).unwrap();
+        let raw = std::fs::read_to_string(vault.join(plain["path"].as_str().unwrap())).unwrap();
+        assert!(!raw.contains("origin:"), "{raw}");
         let _ = std::fs::remove_dir_all(&vault);
     }
 }

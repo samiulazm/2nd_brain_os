@@ -1067,6 +1067,14 @@ fn reject_duplicate(workspace: &Path, kind: &str, title: &str, today: i64) -> Re
     Ok(())
 }
 
+/// Front-matter lines for a note an agent run filed: which run, and that
+/// the user has not confirmed it yet. Briefs label such items "inferred".
+fn push_origin(fm: &mut String, origin: Option<&str>) {
+    if let Some(run) = origin.map(str::trim).filter(|r| !r.is_empty()) {
+        fm.push_str(&format!("origin: {}\nconfirmed: false\n", yaml_str(run)));
+    }
+}
+
 pub struct NewCommitment<'a> {
     pub title: &'a str,
     pub due: Option<&'a str>,
@@ -1079,6 +1087,9 @@ pub struct NewCommitment<'a> {
     pub confidence: Option<f64>,
     /// True when someone else owes the user: the note gets status `waiting`.
     pub waiting: bool,
+    /// Id of the agent run that filed this, if one did. The note is then
+    /// marked `confirmed: false` until the user has looked at it.
+    pub origin: Option<&'a str>,
 }
 
 pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<Created, String> {
@@ -1116,6 +1127,7 @@ pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<Created,
     if let Some(conf) = c.confidence {
         fm.push_str(&format!("confidence: {}\n", conf.clamp(0.0, 1.0)));
     }
+    push_origin(&mut fm, c.origin);
     fm.push_str("---\n\n");
 
     let mut body = format!("{fm}# {title}\n");
@@ -1143,6 +1155,8 @@ pub struct NewOpportunity<'a> {
     /// The sentence the opportunity was read from, word for word.
     pub source_quote: Option<&'a str>,
     pub confidence: Option<f64>,
+    /// Id of the agent run that filed this, if one did.
+    pub origin: Option<&'a str>,
 }
 
 pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Created, String> {
@@ -1196,6 +1210,7 @@ pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Create
     if let Some(conf) = o.confidence {
         fm.push_str(&format!("confidence: {}\n", conf.clamp(0.0, 1.0)));
     }
+    push_origin(&mut fm, o.origin);
     fm.push_str("---\n\n");
 
     let mut body = format!("{fm}# {title}\n");
@@ -1487,6 +1502,7 @@ mod tests {
             notes: None,
             confidence: None,
             waiting: false,
+            origin: None,
         }
     }
 
@@ -1595,6 +1611,25 @@ mod tests {
     }
 
     #[test]
+    fn a_note_filed_by_an_agent_run_says_so() {
+        let v = vault("origin");
+        let by_agent = create_commitment(&v, &NewCommitment {
+            origin: Some("20261201-073000-abcdef"),
+            ..promise("Send deck")
+        }).unwrap();
+        let raw = std::fs::read_to_string(v.join(&by_agent.path)).unwrap();
+        let (fm, _) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["origin"], "20261201-073000-abcdef");
+        assert_eq!(fm["confirmed"], false);
+
+        let by_user = create_commitment(&v, &promise("Call Ben")).unwrap();
+        let raw = std::fs::read_to_string(v.join(&by_user.path)).unwrap();
+        assert!(!raw.contains("origin:") && !raw.contains("confirmed:"), "{raw}");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
     fn the_same_promise_is_not_filed_twice() {
         let v = vault("dup");
         let first = create_commitment(&v, &promise("Send deck to Anna")).unwrap();
@@ -1624,6 +1659,7 @@ mod tests {
             source: None,
             source_quote: None,
             confidence: None,
+            origin: None,
         };
         let made = create_opportunity(&v, &NewOpportunity {
             deadline: Some(&deadline),

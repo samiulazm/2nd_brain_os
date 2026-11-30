@@ -117,6 +117,20 @@ impl TriggerKind {
     }
 }
 
+/// How a recipe's writes reach the vault.
+///
+/// `Branch` is the original behaviour: the run works on its own Git branch
+/// and the user accepts or rejects the result. `Zone` writes straight into
+/// the vault, but only inside the agent zone (`brain/` and `inbox/`), and
+/// keeps a journal so the run can be undone. See `agent_zone.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteMode {
+    #[default]
+    Branch,
+    Zone,
+}
+
 /// Wire-format struct mirrored 1:1 with the YAML file. We deserialize into
 /// this with a permissive shape and then validate / normalize into
 /// [`Recipe`]. Doing it in two phases lets us emit a useful error message
@@ -146,6 +160,8 @@ struct RecipeRaw {
     base_url: Option<String>,
     #[serde(default)]
     tools: Option<Vec<String>>,
+    #[serde(default, rename = "write-mode")]
+    write_mode: Option<String>,
 }
 
 /// Validated, runtime-ready recipe. Constructed via [`parse_recipe`] from a
@@ -175,6 +191,8 @@ pub struct Recipe {
     pub model: String,
     pub base_url: Option<String>,
     pub tools: Vec<String>,
+    /// `write-mode:` in the YAML. Defaults to `branch`.
+    pub write_mode: WriteMode,
 }
 
 impl Recipe {
@@ -580,6 +598,17 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
     }
 
     let slug = Recipe::slugify(&raw.name);
+    let write_mode = match raw.write_mode.as_deref().map(str::trim) {
+        None | Some("") | Some("branch") => WriteMode::Branch,
+        Some("zone") => WriteMode::Zone,
+        Some(other) => {
+            return Err(format!(
+                "recipe '{}': write-mode must be `branch` or `zone`, got `{other}`",
+                raw.name
+            ))
+        }
+    };
+
     Ok(Recipe {
         name: raw.name,
         slug,
@@ -595,6 +624,7 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         model: raw.model.unwrap_or_default(),
         base_url: raw.base_url,
         tools,
+        write_mode,
     })
 }
 
@@ -634,6 +664,9 @@ pub fn recipe_to_yaml(recipe: &Recipe) -> String {
     if !recipe.tools.is_empty() {
         let tools: Vec<serde_yaml::Value> = recipe.tools.iter().map(|t| t.clone().into()).collect();
         map.insert("tools".into(), serde_yaml::Value::Sequence(tools));
+    }
+    if recipe.write_mode == WriteMode::Zone {
+        map.insert("write-mode".into(), "zone".to_string().into());
     }
     serde_yaml::to_string(&map).unwrap_or_default()
 }
@@ -810,14 +843,68 @@ impl ScheduleState {
     }
 }
 
-pub fn schedule_state_path(workspace: &Path) -> PathBuf {
+/// Where schedule state files are kept. Set once at startup to a folder in
+/// the app's own data directory.
+static SCHEDULE_STATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep schedule state outside the vault, in `dir`.
+///
+/// It must not live in the vault. The state changes on every scheduled run,
+/// and a vault under Git does not ignore `.solomd/` by default, so a state
+/// file there shows up as an uncommitted change. A recipe that works on a
+/// review branch refuses to start while the vault has uncommitted changes:
+/// the scheduler's own bookkeeping was blocking the runs it scheduled.
+/// Keeping it with the app also makes it per-device whatever the sync
+/// settings are.
+pub fn set_schedule_state_dir(dir: PathBuf) {
+    let _ = SCHEDULE_STATE_DIR.set(dir);
+}
+
+/// A short, stable name for a vault path: FNV-1a over the path with
+/// separators and letter case normalised, so the same folder always maps to
+/// the same file however the path was spelled.
+pub fn workspace_key(workspace: &Path) -> String {
+    let text = workspace.to_string_lossy().replace('\\', "/").to_lowercase();
+    let text = text.trim_start_matches("//?/").trim_end_matches('/');
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn legacy_schedule_state_path(workspace: &Path) -> PathBuf {
     workspace.join(".solomd").join("recipe-schedule.json")
+}
+
+pub fn schedule_state_path(workspace: &Path) -> PathBuf {
+    match SCHEDULE_STATE_DIR.get() {
+        Some(dir) => dir.join(format!("{}.json", workspace_key(workspace))),
+        // Not configured (unit tests, tools with no app around them): fall
+        // back to the vault.
+        None => legacy_schedule_state_path(workspace),
+    }
 }
 
 /// Read the schedule state. A missing or unreadable file is an empty state,
 /// which the scheduler treats as "first time seeing every recipe".
 pub fn load_schedule_state(workspace: &Path) -> ScheduleState {
-    fs::read_to_string(schedule_state_path(workspace))
+    let path = schedule_state_path(workspace);
+    let legacy = legacy_schedule_state_path(workspace);
+    if path != legacy && legacy.exists() {
+        // The state used to be written into the vault. Carry it over if
+        // there is no new file yet, then remove it so it stops showing up
+        // as a change there.
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = fs::copy(&legacy, &path);
+        }
+        let _ = fs::remove_file(&legacy);
+    }
+    fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
@@ -1424,6 +1511,38 @@ prompt: hi
         assert!(due.is_empty());
         assert!(changed);
         assert!(s.handled.is_empty());
+    }
+
+    #[test]
+    fn write_mode_defaults_to_branch_and_accepts_zone() {
+        let base = "name: R\ntrigger: manual\nallow-write: true\nprompt: x\n";
+        let plain = parse_recipe(base, None).unwrap();
+        assert_eq!(plain.write_mode, WriteMode::Branch);
+        assert!(!recipe_to_yaml(&plain).contains("write-mode"));
+
+        let zone = parse_recipe(&format!("{base}write-mode: zone\n"), None).unwrap();
+        assert_eq!(zone.write_mode, WriteMode::Zone);
+        assert!(recipe_to_yaml(&zone).contains("write-mode: zone"));
+        assert_eq!(
+            parse_recipe(&recipe_to_yaml(&zone), None).unwrap().write_mode,
+            WriteMode::Zone
+        );
+
+        assert_eq!(
+            parse_recipe(&format!("{base}write-mode: branch\n"), None).unwrap().write_mode,
+            WriteMode::Branch
+        );
+        let err = parse_recipe(&format!("{base}write-mode: yolo\n"), None).unwrap_err();
+        assert!(err.contains("write-mode must be"), "{err}");
+    }
+
+    #[test]
+    fn a_vault_always_maps_to_the_same_state_file() {
+        let a = workspace_key(Path::new("C:\\Users\\me\\Vault"));
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, workspace_key(Path::new("c:/users/ME/vault/")));
+        assert_eq!(a, workspace_key(Path::new("\\\\?\\C:\\Users\\me\\Vault")));
+        assert_ne!(a, workspace_key(Path::new("C:\\Users\\me\\Vault2")));
     }
 
     #[test]

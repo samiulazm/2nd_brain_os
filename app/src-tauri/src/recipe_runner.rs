@@ -40,12 +40,13 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use super::agent_run::{self, RecipeMeta, RunHandle, RunMeta, RunStatus, TokenCounts};
 use super::agent_tools;
+use super::agent_zone;
 use super::ai_proxy::{
     self, resolve_provider, run_chat_anthropic_loop, run_chat_ollama, run_chat_openai_loop,
     ChatMessage, ChatRequest,
 };
 use super::recipes::{
-    self, Recipe, TriggerCtx, TriggerKind, WRITE_CAP_MAX,
+    self, Recipe, TriggerCtx, TriggerKind, WriteMode, WRITE_CAP_MAX,
 };
 
 // ---------------------------------------------------------------------------
@@ -413,6 +414,33 @@ pub async fn recipes_reject_run(
     Ok(())
 }
 
+/// Undo a run that wrote directly into the agent zone (`write-mode: zone`):
+/// delete the notes it created and put back the ones it changed. Anything
+/// edited since the run is left alone and listed in the report, so undoing
+/// an agent cannot destroy something the user typed. Runs that worked on a
+/// review branch are taken back with Reject instead.
+#[tauri::command]
+pub async fn recipes_undo_run(
+    workspace: String,
+    run_id: String,
+) -> Result<agent_zone::UndoReport, String> {
+    validate_run_id(&run_id)?;
+    let ws = PathBuf::from(&workspace);
+    let run_dir = ws.join(".solomd").join("agent-runs").join(&run_id);
+    let report = tauri::async_runtime::spawn_blocking({
+        let ws = ws.clone();
+        move || agent_zone::undo(&ws, &run_dir)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))??;
+    if let Ok(mut meta) = agent_run::read_run_meta(&ws, &run_id) {
+        meta.accepted = Some(false);
+        meta.status = "undone".to_string();
+        let _ = agent_run::write_run_meta(&ws, &run_id, &meta);
+    }
+    Ok(report)
+}
+
 fn merge_branch_into_main(workspace: &Path, branch: &str) -> Result<(), String> {
     let repo = Repository::open(workspace).map_err(|e| format!("git open: {e}"))?;
     // Locate target ("main" first, "master" as fallback).
@@ -658,6 +686,16 @@ pub fn workspace_has_dirty_changes(workspace: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+/// One recipe run at a time, whatever its mode.
+///
+/// A run on a review branch checks that branch out in the user's working
+/// tree and force-switches back at the end. Anything another run writes in
+/// between is swept onto that branch and then vanishes from the working
+/// tree. The per-recipe cooldown only stops a recipe overlapping with
+/// itself, so two different recipes triggered by the same save could do
+/// exactly this. Runs now queue here instead.
+static RUN_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Drive a single recipe end-to-end:
 ///   1. cooldown check
 ///   2. mint run id + create AutoGit branch
@@ -732,13 +770,19 @@ pub async fn run_recipe(
         slug: recipe.slug.clone(),
     };
 
+    let _run_gate = RUN_GATE.lock().await;
+    let zone = recipe.write_mode == WriteMode::Zone;
+
     // Refuse to start when the user has uncommitted WIP. The AutoGit
     // branch sandbox migrates uncommitted edits onto the agent branch
     // (CheckoutBuilder::safe), the commit_branch_changes sweep would
     // then add_all("*") them into the agent's commit, and restore_head's
     // force checkout would silently destroy any surviving WIP. Refusing
     // up-front closes that data-loss window cleanly.
-    match workspace_has_dirty_changes(workspace) {
+    //
+    // A zone run never switches branches, so uncommitted work in the vault
+    // is not at risk and there is nothing to refuse.
+    match if zone { Ok(false) } else { workspace_has_dirty_changes(workspace) } {
         Ok(true) => {
             let err = "workspace has uncommitted changes; commit or stash before running recipes".to_string();
             // Surface a stub run-finished event so the UI history shows
@@ -769,12 +813,19 @@ pub async fn run_recipe(
     }
     ctx.workspace = workspace.to_path_buf();
 
-    let branch_name = format!("agent/{}/{}", recipe.slug, run_id);
+    // A zone run has no branch; its record is the journal in the run folder.
+    let branch_name = if zone {
+        String::new()
+    } else {
+        format!("agent/{}/{}", recipe.slug, run_id)
+    };
 
     // Create the agent branch off HEAD. If this fails we abort early —
     // no run dir is created. The cooldown slot is freed automatically by
     // `_cooldown_guard` going out of scope on return.
-    create_agent_branch(workspace, &branch_name)?;
+    if !zone {
+        create_agent_branch(workspace, &branch_name)?;
+    }
 
     // Build initial meta.
     let now = Utc::now().timestamp();
@@ -839,6 +890,11 @@ pub async fn run_recipe(
     match exec {
         Ok(()) => {
             final_meta.status = RunStatus::Ok.as_str().to_string();
+            // Nothing waits on a branch for review: the writes are already
+            // in the vault, and Undo is how they are taken back.
+            if zone {
+                final_meta.accepted = Some(true);
+            }
         }
         Err(e) => {
             final_meta.status = RunStatus::Error.as_str().to_string();
@@ -1145,7 +1201,19 @@ async fn run_recipe_chat_loop(
     };
 
     // ----- 3. Pre-checkout agent branch + install write-cap -----
-    let prev_head = checkout_branch(workspace, branch)?;
+    let zone = recipe.write_mode == WriteMode::Zone;
+    let prev_head = if zone {
+        // Direct writes: stay on the user's branch, and journal every write
+        // so the run can be undone (see agent_zone.rs).
+        agent_zone::begin(
+            workspace,
+            run_id,
+            &workspace.join(".solomd").join("agent-runs").join(run_id),
+        );
+        String::new()
+    } else {
+        checkout_branch(workspace, branch)?
+    };
     let cap = recipe.write_cap.min(WRITE_CAP_MAX);
     agent_tools::install_recipe_write_cap(workspace, cap);
 
@@ -1233,7 +1301,15 @@ async fn run_recipe_chat_loop(
         .map(|(used, _cap)| used)
         .unwrap_or(0);
 
-    if let Err(e) = commit_branch_changes(workspace, branch, &handle, recipe, writes_consumed) {
+    if zone {
+        let written = agent_zone::end(workspace);
+        let paths: Vec<&str> = written.iter().map(|w| w.path.as_str()).collect();
+        let _ = handle.append_step(serde_json::json!({
+            "kind": "note",
+            "text": format!("wrote {} file(s) directly: {}", written.len(), paths.join(", ")),
+            "files": paths,
+        }));
+    } else if let Err(e) = commit_branch_changes(workspace, branch, &handle, recipe, writes_consumed) {
         // Log + continue — the chat result is the important signal.
         let _ = handle.append_step(serde_json::json!({
             "kind": "note",
@@ -1243,7 +1319,9 @@ async fn run_recipe_chat_loop(
 
     // ----- 6. Cleanup: clear write-cap registry, restore HEAD to main -----
     agent_tools::clear_recipe_write_cap(workspace);
-    if let Err(e) = restore_head(workspace, &prev_head) {
+    if zone {
+        // Nothing was checked out, so there is nothing to switch back to.
+    } else if let Err(e) = restore_head(workspace, &prev_head) {
         let _ = handle.append_step(serde_json::json!({
             "kind": "note",
             "text": format!("restore_head failed: {e}"),
@@ -1538,6 +1616,11 @@ fn commit_on_branch(
 ///
 /// Schedules are read in the machine's local time zone.
 pub fn spawn_cron_loop(app: AppHandle) {
+    // Schedule bookkeeping lives with the app, not in the vault (see
+    // `recipes::set_schedule_state_dir`).
+    if let Ok(dir) = app.path().app_data_dir() {
+        recipes::set_schedule_state_dir(dir.join("recipe-schedule"));
+    }
     tauri::async_runtime::spawn(async move {
         // True while a batch of scheduled runs is in progress. No new batch
         // starts until it finishes.
@@ -1655,6 +1738,7 @@ mod tests {
             model: "qwen2.5:1.5b".into(),
             base_url: None,
             tools: vec![],
+            write_mode: WriteMode::Branch,
         };
         assert_eq!(provider_for(&r), "ollama");
     }
@@ -1676,6 +1760,7 @@ mod tests {
             model: "claude".into(),
             base_url: None,
             tools: vec![],
+            write_mode: WriteMode::Branch,
         };
         assert_eq!(provider_for(&r), "anthropic");
     }

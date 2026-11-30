@@ -37,6 +37,16 @@ export interface RecipeSummary {
   next_run_at: number | null;
 }
 
+/** What undoing an agent-zone run did. Mirrors `agent_zone::UndoReport`. */
+export interface UndoReport {
+  /** Files the run created, now deleted. */
+  removed: string[];
+  /** Files the run changed, now back to their earlier content. */
+  restored: string[];
+  /** Files left as they are (edited since the run, or already gone). */
+  skipped: { path: string; reason: string }[];
+}
+
 export interface RecipeMeta {
   name: string;
   path: string;
@@ -226,6 +236,23 @@ export const useRecipesStore = defineStore('recipes', {
       } catch (e) {
         this.lastError = String(e);
         return false;
+      }
+    },
+
+    /**
+     * Undo a run that wrote straight into brain/ and inbox/
+     * (`write-mode: zone`). Such a run has no branch to reject; it is taken
+     * back from its journal. Returns what was reverted, or null on error.
+     */
+    async undo(workspace: string, runId: string): Promise<UndoReport | null> {
+      this.lastError = null;
+      try {
+        const report = await invoke<UndoReport>('recipes_undo_run', { workspace, runId });
+        await this.refresh(workspace);
+        return report;
+      } catch (e) {
+        this.lastError = String(e);
+        return null;
       }
     },
 

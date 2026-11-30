@@ -1049,6 +1049,7 @@ impl SoloMdServer {
                 notes: args.0.notes.as_deref(),
                 confidence: args.0.confidence,
                 waiting: args.0.waiting.unwrap_or(false),
+                origin: None,
             },
         )
         .map_err(|e| McpError::invalid_params(e, None))?;
@@ -1093,6 +1094,7 @@ impl SoloMdServer {
                 source: args.0.source.as_deref(),
                 source_quote: args.0.source_quote.as_deref(),
                 confidence: args.0.confidence,
+                origin: None,
             },
         )
         .map_err(|e| McpError::invalid_params(e, None))?;

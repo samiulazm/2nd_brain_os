@@ -101,6 +101,9 @@ mod watcher;
 mod agent_run;
 #[path = "agent_tools.rs"]
 mod agent_tools;
+// Prodigy Brain — where a recipe may write directly, and how to undo it.
+#[path = "agent_zone.rs"]
+mod agent_zone;
 // Prodigy Brain — memory tools backed by the shared `brain-core` crate.
 #[path = "brain_tools.rs"]
 mod brain_tools;
@@ -945,6 +948,7 @@ pub fn run_with(initial_file: Option<String>) {
             recipe_runner::recipes_run_diff,
             recipe_runner::recipes_accept_run,
             recipe_runner::recipes_reject_run,
+            recipe_runner::recipes_undo_run,
             cookbook::cookbook_list,
             cookbook::cookbook_get,
             cookbook::cookbook_install,

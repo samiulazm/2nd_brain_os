@@ -3,6 +3,9 @@ trigger: schedule
 # Schedule is cron in your local time.
 schedule: "0 7 * * *"
 allow-write: true
+# Write straight into brain/ and inbox/ instead of onto a Git review branch.
+# Each run keeps a journal and can be undone.
+write-mode: zone
 write-cap: 5
 # Memory tools only for writing: this recipe cannot write anywhere except
 # brain/opportunities/.

@@ -3,6 +3,9 @@ trigger: schedule
 # Schedule is cron in your local time.
 schedule: "0 17 * * SUN"
 allow-write: true
+# Write straight into brain/ and inbox/ instead of onto a Git review branch.
+# Each run keeps a journal and can be undone.
+write-mode: zone
 write-cap: 1
 tools: [list_open_loops, list_opportunities, get_goal_context, list_notes, read_note, search, autogit_log, write_note]
 prompt: |

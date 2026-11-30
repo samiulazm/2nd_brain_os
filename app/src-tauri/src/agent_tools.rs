@@ -1150,7 +1150,15 @@ pub fn dispatch_tool_inner(workspace: &Path, tool: &str, args: Value) -> Result<
     if is_write_tool(tool) {
         charge_write_cap(workspace)?;
     }
-    match tool {
+    // Prodigy Brain agent zone: inside a direct-write run this refuses a
+    // write outside brain/ and inbox/, and keeps what is needed to undo the
+    // write. Outside such a run it does nothing.
+    let zone_pending = if is_write_tool(tool) {
+        super::agent_zone::before_write(workspace, tool, &args)?
+    } else {
+        None
+    };
+    let result = match tool {
         "list_notes" => tool_list_notes(workspace, &args),
         "read_note" => tool_read_note(workspace, &args),
         "search" => tool_search(workspace, &args),
@@ -1166,7 +1174,11 @@ pub fn dispatch_tool_inner(workspace: &Path, tool: &str, args: Value) -> Result<
         // charge above has already run for the ones that write.
         other => super::brain_tools::dispatch(workspace, other, &args)
             .unwrap_or_else(|| Err(format!("unknown tool: {other}"))),
+    };
+    if let (Some(pending), Ok(value)) = (zone_pending, &result) {
+        super::agent_zone::after_write(workspace, pending, tool, value);
     }
+    result
 }
 
 // ---------------------------------------------------------------------------

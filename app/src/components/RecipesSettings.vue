@@ -186,6 +186,27 @@ async function rejectRun(run: RunMeta) {
   else if (store.lastError) toasts.error(store.lastError);
 }
 
+// A run that wrote straight into brain/ and inbox/ (write-mode: zone) has no
+// branch to reject. It is taken back from its journal instead; anything
+// edited since the run is left alone and counted as skipped.
+function canUndo(run: RunMeta): boolean {
+  return !!run.recipe && !run.recipe.branch && run.status === 'ok';
+}
+
+async function undoRun(run: RunMeta) {
+  if (!folder.value) return;
+  if (!window.confirm(t('recipes.confirmUndo'))) return;
+  const report = await store.undo(folder.value, run.run_id);
+  if (!report) {
+    if (store.lastError) toasts.error(store.lastError);
+    return;
+  }
+  const reverted = report.removed.length + report.restored.length;
+  const skipped = report.skipped.length;
+  const tail = skipped ? ` · ${t('recipes.undoSkipped')} ${skipped}` : '';
+  toasts.success(`${t('recipes.toastUndone')} ${reverted}${tail}`);
+}
+
 // ---------------------------------------------------------------------------
 // History panel
 // ---------------------------------------------------------------------------
@@ -506,6 +527,9 @@ async function installCookbookEntry(entry: CookbookEntry) {
               </span>
             </div>
             <div v-if="expandedHistory === run.run_id" class="recipes__historyBody">
+              <p v-if="canUndo(run)">
+                <button @click.stop="undoRun(run)">{{ t('recipes.btnUndo') }}</button>
+              </p>
               <h5>{{ t('recipes.traceHeading') }}</h5>
               <TraceView
                 v-if="folder"

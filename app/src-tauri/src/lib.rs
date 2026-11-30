@@ -80,6 +80,8 @@ pub mod saf_android;
 // panel runner and the recipe runner attach to it.
 pub mod agent_run;
 pub mod agent_tools;
+// Prodigy Brain — where a recipe may write directly, and how to undo it.
+pub mod agent_zone;
 // Prodigy Brain — memory tools backed by the shared `brain-core` crate.
 pub mod brain_tools;
 // v4.0 — provider pricing table for cost estimates written into
@@ -506,6 +508,8 @@ pub fn run() {
             recipe_runner::recipes_accept_run,
             #[cfg(not(target_os = "android"))]
             recipe_runner::recipes_reject_run,
+            #[cfg(not(target_os = "android"))]
+            recipe_runner::recipes_undo_run,
             cookbook::cookbook_list,
             cookbook::cookbook_get,
             cookbook::cookbook_install,
