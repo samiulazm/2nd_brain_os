@@ -141,12 +141,21 @@ struct Facts<'a> {
 
 impl Facts<'_> {
     fn inferred(&self, path: &str, confidence: Option<f64>) -> bool {
-        let unconfirmed = self
+        let confirmed = self
             .by_path
             .get(path)
             .and_then(|o| o.frontmatter.get("confirmed"))
-            .is_some_and(|v| v.as_bool() == Some(false) || v.as_str() == Some("false"));
-        unconfirmed || confidence.is_some_and(|c| c < SURE)
+            .and_then(|v| match v {
+                serde_json::Value::Bool(b) => Some(*b),
+                serde_json::Value::String(s) => s.trim().parse::<bool>().ok(),
+                _ => None,
+            });
+        match confirmed {
+            // The user has said it is theirs: the agent's doubt no longer matters.
+            Some(true) => false,
+            Some(false) => true,
+            None => confidence.is_some_and(|c| c < SURE),
+        }
     }
 
     /// The day an object was recorded: its `created` date, else the file's
@@ -656,6 +665,11 @@ mod tests {
         assert_eq!(b.items[3].next_step, "Send Ben a one-line reminder.");
         assert_eq!(b.items[4].reason, "Moves your goal \"Launch beta\". Due in 9 days, Wednesday 9 Dec.");
         assert!(b.items[4].inferred, "confidence below 0.8");
+        // Once the user says an item is useful it is theirs, and the label goes.
+        memory::give_feedback(&v, &v.join("brain/commitments/pricing.md"), "useful").unwrap();
+        memory::give_feedback(&v, &v.join("brain/commitments/send-deck.md"), "useful").unwrap();
+        let again = daily_brief(&v, today());
+        assert!(again.items.iter().all(|i| !i.inferred), "{:?}", slots(&again));
         assert_eq!(b.items[5].reason, "Open for 40 days with no date and no goal.");
 
         assert_eq!((b.open_commitments, b.past_their_date, b.live_opportunities), (6, 1, 2));

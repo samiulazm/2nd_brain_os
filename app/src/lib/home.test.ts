@@ -6,6 +6,8 @@ import {
   HOME_ON_LAUNCH_KEY,
   absolutePath,
   duePhrase,
+  feedbackChoices,
+  hasVerdicts,
   hiddenCount,
   homeOnLaunch,
   noteStem,
@@ -42,6 +44,22 @@ test('due dates are phrased without blame', () => {
   for (const [key, text] of Object.entries(home)) {
     assert.doesNotMatch(text, /overdue|you failed|behind|forgot|ignored|!/i, `home.${key}: ${text}`);
   }
+});
+
+test('feedback buttons fit the item, and the summary waits for a verdict', () => {
+  assert.deepEqual(feedbackChoices({ inferred: true }), ['done', 'useful', 'wrong', 'later', 'let_go']);
+  assert.deepEqual(feedbackChoices({ inferred: false }), ['done', 'later', 'let_go']);
+  // Every button has its label and its confirmation message.
+  const home = en.home as Record<string, string>;
+  for (const choice of feedbackChoices({ inferred: true })) {
+    assert.equal(typeof home['fb_' + choice], 'string', 'missing label for ' + choice);
+    assert.equal(typeof home['fbDone_' + choice], 'string', 'missing message for ' + choice);
+  }
+
+  const none = { agent_found: 4, kept: 0, let_go: 0, wrong: 0, not_judged: 4, precision: null };
+  assert.equal(hasVerdicts(null), false);
+  assert.equal(hasVerdicts(none), false);
+  assert.equal(hasVerdicts({ ...none, wrong: 1, not_judged: 3, precision: 0 }), true);
 });
 
 test('a memory note path is turned into the path the index uses', () => {

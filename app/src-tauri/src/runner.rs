@@ -933,6 +933,8 @@ pub fn run_with(initial_file: Option<String>) {
             agent_tools::agent_list_runs,
             brain_tools::brain_tool,
             brain_tools::brain_review_resolve,
+            brain_tools::brain_feedback,
+            brain_tools::brain_feedback_summary,
             presence_tray::presence_get,
             presence_tray::presence_set,
             presence_tray::presence_request_quit,

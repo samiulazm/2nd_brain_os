@@ -63,6 +63,35 @@ export interface ReviewItem {
   source_quote?: string;
 }
 
+/** The answers the user can give about a brief item (brain_feedback). */
+export type Feedback = 'done' | 'useful' | 'wrong' | 'later' | 'let_go';
+
+/**
+ * The buttons under a brief item, in order. "Useful" is only offered while
+ * an item is still inferred: once the user has confirmed it there is nothing
+ * left to confirm.
+ */
+export function feedbackChoices(item: Pick<BriefItem, 'inferred'>): Feedback[] {
+  return item.inferred
+    ? ['done', 'useful', 'wrong', 'later', 'let_go']
+    : ['done', 'later', 'let_go'];
+}
+
+/** What agents found and how the user judged it (brain_feedback_summary). */
+export interface FeedbackSummary {
+  agent_found: number;
+  kept: number;
+  let_go: number;
+  wrong: number;
+  not_judged: number;
+  precision: number | null;
+}
+
+/** Show the summary line only once the user has judged something. */
+export function hasVerdicts(s: FeedbackSummary | null): s is FeedbackSummary {
+  return !!s && s.kept + s.let_go + s.wrong > 0;
+}
+
 /** Home shows this many brief items until the user asks for the rest. */
 export const HOME_FIRST = 3;
 

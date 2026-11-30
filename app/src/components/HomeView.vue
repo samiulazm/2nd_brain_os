@@ -32,10 +32,15 @@ import {
   HOME_ON_LAUNCH_KEY,
   absolutePath,
   duePhrase,
+  feedbackChoices,
+  hasVerdicts,
   hiddenCount,
   homeOnLaunch,
   visibleItems,
   type Brief,
+  type BriefItem,
+  type Feedback,
+  type FeedbackSummary,
   type OpenLoop,
   type ReviewItem,
 } from '../lib/home';
@@ -58,6 +63,8 @@ const showAll = ref(false);
 const captureText = ref('');
 const capturing = ref(false);
 const resolving = ref('');
+const summary = ref<FeedbackSummary | null>(null);
+const answering = ref('');
 const onLaunch = ref(homeOnLaunch((k) => localStorage.getItem(k)));
 
 async function brain<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -73,12 +80,14 @@ async function refresh() {
   }
   loading.value = true;
   try {
-    const [b, r] = await Promise.all([
+    const [b, r, s] = await Promise.all([
       brain<Brief>('get_daily_brief'),
       brain<{ review: ReviewItem[] }>('list_review_queue'),
+      invoke<FeedbackSummary>('brain_feedback_summary', { workspace: folder.value }).catch(() => null),
     ]);
     brief.value = b;
     review.value = r.review ?? [];
+    summary.value = s;
     if (loops.value) await loadLoops();
     failed.value = '';
   } catch (e) {
@@ -140,6 +149,22 @@ async function resolve(item: ReviewItem, decision: 'accept' | 'dismiss') {
     toasts.error(String(e));
   } finally {
     resolving.value = '';
+  }
+}
+
+/** The user's answer about a brief item: written into the note, then the
+ *  brief is put together again so the next thing can move up. */
+async function answer(item: BriefItem, feedback: Feedback) {
+  if (!folder.value || answering.value) return;
+  answering.value = item.path;
+  try {
+    await invoke('brain_feedback', { workspace: folder.value, path: item.path, feedback });
+    toasts.success(t('home.fbDone_' + feedback));
+    await refresh();
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    answering.value = '';
   }
 }
 
@@ -223,6 +248,20 @@ onBeforeUnmount(() => {
             <span class="home__step-label">{{ t('home.nextStep') }}</span>
             {{ item.next_step }}
           </p>
+          <div class="home__answers" role="group" :aria-label="t('home.fbGroup')">
+            <button
+              v-for="choice in feedbackChoices(item)"
+              :key="choice"
+              class="home__answer"
+              type="button"
+              :data-feedback="choice"
+              :title="t('home.fbHint_' + choice)"
+              :disabled="answering === item.path"
+              @click="answer(item, choice)"
+            >
+              {{ t('home.fb_' + choice) }}
+            </button>
+          </div>
         </article>
 
         <button
@@ -322,6 +361,16 @@ onBeforeUnmount(() => {
 
     <p v-else-if="loading" class="home__empty">{{ t('home.loading') }}</p>
 
+    <p v-if="hasVerdicts(summary)" class="home__summary">
+      {{
+        t('home.summary', {
+          found: summary.agent_found,
+          right: summary.kept + summary.let_go,
+          wrong: summary.wrong,
+        })
+      }}
+    </p>
+
     <footer class="home__foot">
       <label class="home__toggle">
         <input v-model="onLaunch" type="checkbox" />
@@ -420,6 +469,35 @@ onBeforeUnmount(() => {
 .home__step-label {
   color: var(--text-faint);
   margin-right: 4px;
+}
+.home__answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.home__answer {
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.home__answer:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+.home__answer:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.home__summary {
+  margin-top: 26px;
+  font-size: 11px;
+  color: var(--text-faint);
 }
 .home__quote {
   margin: 8px 0 0;

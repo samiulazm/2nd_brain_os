@@ -1613,6 +1613,132 @@ pub fn resolve_review(workspace: &Path, path: &Path, decision: &str) -> Result<V
     }
 }
 
+// ---------------------------------------------------------------------------
+// Feedback
+// ---------------------------------------------------------------------------
+//
+// What the user says about an item the brief showed them. It is written
+// into the item's own front matter, so it is part of the note, travels with
+// the vault and needs no separate store: every number about how well the
+// agents are doing can be worked out again by reading the notes.
+//
+// Like accepting a review item, this is the user's judgement. It is offered
+// to the app's screens only, never to an agent as a tool.
+
+/// The answers the user can give.
+pub const FEEDBACK: &[&str] = &["done", "useful", "wrong", "later", "let_go"];
+
+/// Record the user's answer about a commitment or an opportunity.
+///
+///   - `done`: it is finished (an opportunity becomes `acted`).
+///   - `useful`: right to show this; the item is the user's now, so it is
+///     marked confirmed and is no longer labelled "inferred".
+///   - `wrong`: this is not a real commitment or opportunity. It is closed,
+///     and the note stays as the record that stops it being filed again.
+///   - `later`: not now; it comes back tomorrow.
+///   - `let_go`: real, but the user is dropping it.
+pub fn give_feedback(workspace: &Path, path: &Path, feedback: &str) -> Result<Value, String> {
+    let obj = load_one(workspace, path)
+        .ok_or_else(|| "not a memory object (front matter needs `type: commitment|opportunity`)".to_string())?;
+    let feedback = feedback.trim().to_lowercase();
+    let closed = |commitment: &'static str, opportunity: &'static str| match obj.kind.as_str() {
+        "commitment" => Ok(commitment),
+        "opportunity" => Ok(opportunity),
+        other => Err(format!("feedback {feedback:?} does not apply to a {other}")),
+    };
+    let today = today_days();
+    let today_text = format_date(today);
+    let tomorrow = format_date(today + 1);
+
+    // (status, snooze_until, feedback to record, confirmed)
+    let (status, snooze, record, confirmed): (Option<&str>, Option<&str>, Option<&str>, bool) =
+        match feedback.as_str() {
+            "done" => (Some(closed("done", "acted")?), None, None, true),
+            "useful" => {
+                closed("", "")?;
+                (None, None, Some("useful"), true)
+            }
+            "wrong" => (Some(closed("dropped", "dismissed")?), None, Some("wrong"), false),
+            "let_go" => (Some(closed("dropped", "dismissed")?), None, Some("let_go"), true),
+            "later" => {
+                closed("", "")?;
+                (Some("snoozed"), Some(tomorrow.as_str()), None, false)
+            }
+            other => {
+                return Err(format!(
+                    "unknown feedback {other:?}. Use one of: {}",
+                    FEEDBACK.join(", ")
+                ))
+            }
+        };
+
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut changes: Vec<(&str, Option<&str>)> = Vec::new();
+    if let Some(s) = status {
+        changes.push(("status", Some(s)));
+        // Leaving "snoozed" clears the date it was waiting for.
+        changes.push(("snooze_until", snooze));
+    }
+    if let Some(r) = record {
+        changes.push(("feedback", Some(r)));
+        changes.push(("feedback_at", Some(&today_text)));
+    }
+    if confirmed {
+        changes.push(("confirmed", Some("true")));
+    }
+    changes.push(("updated", Some(&today_text)));
+    update_fm(path, &raw, &changes)?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": obj.rel_path,
+        "kind": obj.kind,
+        "feedback": feedback,
+        "status": status.unwrap_or(if obj.status.is_empty() { "open" } else { obj.status.as_str() }),
+        "snooze_until": snooze,
+    }))
+}
+
+/// How the items that agents filed have fared with the user. Counted from
+/// the notes themselves (an agent-filed note carries `origin`).
+///
+/// `precision` is the share judged right among those the user has judged:
+/// kept / (kept + wrong). It is `null` until something has been judged.
+pub fn feedback_summary(workspace: &Path) -> Value {
+    let (mut found, mut kept, mut wrong, mut let_go) = (0u32, 0u32, 0u32, 0u32);
+    for o in load_objects(workspace, None) {
+        if !matches!(o.kind.as_str(), "commitment" | "opportunity")
+            || fm_str(&o.frontmatter, "origin").is_none()
+        {
+            continue;
+        }
+        found += 1;
+        let confirmed = o
+            .frontmatter
+            .get("confirmed")
+            .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+        match fm_str(&o.frontmatter, "feedback").as_deref() {
+            Some("wrong") => wrong += 1,
+            Some("let_go") => let_go += 1,
+            // Real, and the user dropped it: the agent was right to find it.
+            _ if confirmed || matches!(o.status.as_str(), "done" | "acted") => kept += 1,
+            _ => {}
+        }
+    }
+    let right = kept + let_go;
+    let judged = right + wrong;
+    serde_json::json!({
+        "agent_found": found,
+        "kept": kept,
+        "let_go": let_go,
+        "wrong": wrong,
+        "not_judged": found - judged,
+        "precision": if judged == 0 { Value::Null } else {
+            serde_json::json!((f64::from(right) / f64::from(judged) * 100.0).round() / 100.0)
+        },
+    })
+}
+
 /// Statuses each kind accepts in `set_status`.
 pub fn allowed_statuses(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -2279,6 +2405,95 @@ mod tests {
         assert!(resolve_review(&v, &v.join("Daily/2026-12-01.md"), "accept").is_err());
         assert!(resolve_review(&v, &v.join("brain/commitments/send-anna-the-deck.md"), "dismiss").unwrap_err().contains("not a review item"));
         let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn feedback_is_written_into_the_note_itself() {
+        let v = vault("feedback");
+        let agent = |title: &'static str| NewCommitment { origin: Some("run-1"), confidence: Some(0.6), ..promise(title) };
+        let fm_of = |rel: &str| -> Value {
+            let raw = std::fs::read_to_string(v.join(rel)).unwrap();
+            let (fm, _) = workspace::split_front_matter(&raw);
+            serde_yaml::from_str(&fm.unwrap()).unwrap()
+        };
+        let tomorrow = format_date(today_days() + 1);
+
+        // Useful: the item becomes the user's own.
+        let a = create_commitment(&v, &agent("Send the deck")).unwrap().path;
+        let out = give_feedback(&v, &v.join(&a), "useful").unwrap();
+        assert_eq!(out["status"], "open");
+        let fm = fm_of(&a);
+        assert_eq!(fm["confirmed"], true);
+        assert_eq!(fm["feedback"], "useful");
+        assert_eq!(fm["feedback_at"], format_date(today_days()));
+        assert_eq!(fm["status"], "open");
+
+        // Later: gone until tomorrow, with no verdict recorded.
+        let b = create_commitment(&v, &agent("Call Ben")).unwrap().path;
+        let out = give_feedback(&v, &v.join(&b), "later").unwrap();
+        assert_eq!(out["snooze_until"], tomorrow.as_str());
+        let fm = fm_of(&b);
+        assert_eq!(fm["status"], "snoozed");
+        assert_eq!(fm["snooze_until"], tomorrow.as_str());
+        assert!(fm.get("feedback").is_none());
+        assert!(open_loops(&v, today_days(), &LoopFilter::default()).iter().all(|l| l.title != "Call Ben"));
+        assert!(open_loops(&v, today_days() + 1, &LoopFilter::default()).iter().any(|l| l.title == "Call Ben"));
+
+        // Done after Later: the snooze date goes, and it counts as confirmed.
+        give_feedback(&v, &v.join(&b), "done").unwrap();
+        let fm = fm_of(&b);
+        assert_eq!(fm["status"], "done");
+        assert!(fm.get("snooze_until").is_none());
+        assert_eq!(fm["confirmed"], true);
+
+        // Wrong: closed, not confirmed, and it stays on record.
+        let c = create_commitment(&v, &agent("Wire the money")).unwrap().path;
+        give_feedback(&v, &v.join(&c), "WRONG").unwrap();
+        let fm = fm_of(&c);
+        assert_eq!(fm["status"], "dropped");
+        assert_eq!(fm["feedback"], "wrong");
+        assert_eq!(fm["confirmed"], false);
+
+        // Let go: real, but dropped.
+        let d = create_commitment(&v, &agent("Reorganise the shelf")).unwrap().path;
+        give_feedback(&v, &v.join(&d), "let_go").unwrap();
+        let fm = fm_of(&d);
+        assert_eq!((fm["status"].as_str(), fm["feedback"].as_str()), (Some("dropped"), Some("let_go")));
+        assert_eq!(fm["confirmed"], true);
+
+        // An opportunity uses its own words for the same answers.
+        let opp = |title: &'static str| NewOpportunity {
+            title, deadline: None, value: None, effort: None, goal: None, why: None,
+            next_action: None, source: None, source_quote: None, confidence: None, origin: Some("run-1"),
+        };
+        let e = create_opportunity(&v, &opp("Founder grant")).unwrap().path;
+        assert_eq!(give_feedback(&v, &v.join(&e), "done").unwrap()["status"], "acted");
+        let f = create_opportunity(&v, &opp("Podcast")).unwrap().path;
+        assert_eq!(give_feedback(&v, &v.join(&f), "let_go").unwrap()["status"], "dismissed");
+
+        // Not for goals, not for ordinary notes, and only the known answers.
+        put(&v, "brain/goals/g.md", "---\ntype: goal\n---\n# G\n");
+        assert!(give_feedback(&v, &v.join("brain/goals/g.md"), "later").unwrap_err().contains("does not apply to a goal"));
+        put(&v, "notes/plain.md", "# Plain\n");
+        assert!(give_feedback(&v, &v.join("notes/plain.md"), "done").unwrap_err().contains("not a memory object"));
+        assert!(give_feedback(&v, &v.join(&a), "maybe").unwrap_err().contains("Use one of: done, useful, wrong, later, let_go"));
+
+        // The numbers are read back from the notes: six agent-found items,
+        // one wrong, five right (three kept, two let go).
+        let by_user = create_commitment(&v, &promise("My own note")).unwrap().path;
+        give_feedback(&v, &v.join(&by_user), "useful").unwrap();
+        let g = create_commitment(&v, &agent("Not looked at yet")).unwrap();
+        assert!(v.join(&g.path).exists());
+        let s = feedback_summary(&v);
+        assert_eq!(s["agent_found"], 7);
+        assert_eq!((s["kept"].as_u64(), s["let_go"].as_u64(), s["wrong"].as_u64()), (Some(3), Some(2), Some(1)));
+        assert_eq!(s["not_judged"], 1);
+        assert_eq!(s["precision"], 0.83);
+
+        let empty = vault("feedback-empty");
+        assert_eq!(feedback_summary(&empty)["precision"], Value::Null);
+        let _ = std::fs::remove_dir_all(&v);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

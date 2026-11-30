@@ -490,6 +490,8 @@ pub fn run() {
             agent_tools::agent_list_runs,
             brain_tools::brain_tool,
             brain_tools::brain_review_resolve,
+            brain_tools::brain_feedback,
+            brain_tools::brain_feedback_summary,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,

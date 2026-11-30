@@ -503,6 +503,39 @@ fn resolve_review(workspace: &Path, path: &str, decision: &str) -> Result<Value,
     memory::resolve_review(workspace, &abs, decision)
 }
 
+/// The user's answer about an item the brief showed: `done`, `useful`,
+/// `wrong`, `later` or `let_go`. Written into the note's front matter.
+///
+/// A command for the app's screens, like `brain_review_resolve`, and for
+/// the same reason not an agent tool: it is the user's judgement of what
+/// the agents produced.
+#[tauri::command]
+pub async fn brain_feedback(
+    workspace: String,
+    path: String,
+    feedback: String,
+) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || give_feedback(&ws, &path, &feedback))
+        .await
+        .map_err(|e| format!("brain_feedback join: {e}"))?
+}
+
+fn give_feedback(workspace: &Path, path: &str, feedback: &str) -> Result<Value, String> {
+    let abs = memory::resolve_existing(workspace, path)?;
+    memory::give_feedback(workspace, &abs, feedback)
+}
+
+/// How the items agents filed have fared with the user: how many were kept,
+/// let go or marked wrong, and the share judged right.
+#[tauri::command]
+pub async fn brain_feedback_summary(workspace: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || memory::feedback_summary(&ws))
+        .await
+        .map_err(|e| format!("brain_feedback_summary join: {e}"))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -604,6 +637,32 @@ mod tests {
         assert!(resolve_review(&vault, "../outside.md", "accept").is_err());
         assert!(resolve_review(&vault, "Daily/2026-12-01.md", "accept").is_err());
 
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn feedback_goes_through_the_app_and_not_through_a_tool() {
+        let vault = std::env::temp_dir().join(format!("prodigy-feedback-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("brain/commitments")).unwrap();
+        std::fs::write(
+            vault.join("brain/commitments/send-deck.md"),
+            "---\ntype: commitment\nstatus: open\norigin: \"run-1\"\nconfirmed: false\n---\n# Send the deck\n",
+        )
+        .unwrap();
+
+        let out = give_feedback(&vault, "brain/commitments/send-deck.md", "useful").unwrap();
+        assert_eq!(out["feedback"], "useful");
+        let raw = std::fs::read_to_string(vault.join("brain/commitments/send-deck.md")).unwrap();
+        assert!(raw.contains("confirmed: true") && raw.contains("feedback: useful"), "{raw}");
+        assert_eq!(memory::feedback_summary(&vault)["kept"], 1);
+
+        // Outside the vault, and not offered to agents under any name.
+        assert!(give_feedback(&vault, "../outside.md", "done").is_err());
+        for name in ["brain_feedback", "give_feedback", "feedback"] {
+            assert!(dispatch(&vault, name, &json!({})).is_none(), "{name} must not be an agent tool");
+            assert!(descriptor(name).is_none());
+        }
         let _ = std::fs::remove_dir_all(&vault);
     }
 
