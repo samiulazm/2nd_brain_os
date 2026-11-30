@@ -130,6 +130,12 @@ mod mcp_profiles;
 mod recipes;
 #[path = "recipe_runner.rs"]
 mod recipe_runner;
+// Prodigy Brain — the on-change trigger: pure decisions and ledger, then
+// the loop that drives them.
+#[path = "on_change.rs"]
+mod on_change;
+#[path = "on_change_runner.rs"]
+mod on_change_runner;
 // v4.0 — bundled recipe cookbook (10+ ready-to-edit YAML templates).
 #[path = "cookbook.rs"]
 mod cookbook;

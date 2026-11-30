@@ -1889,10 +1889,30 @@ struct TurnOutcome {
     tokens_out: u64,
 }
 
+/// The tools one request may use: the list it asked for (or the default
+/// set), without the write tools when `allow_write` is off.
+///
+/// This one list is both what the model is offered and what the tool loop
+/// will run. The second half matters: a model can return any tool name it
+/// likes, and text in a note can ask it to. Before this check a recipe
+/// limited to `read_note` could still have `write_note` executed, simply
+/// because the model said so.
+fn permitted_tool_names(req: &ChatRequest) -> Vec<String> {
+    let allow_write = req.allow_write.unwrap_or(false);
+    let names: Vec<String> = match &req.tools {
+        Some(v) => v.clone(),
+        None if allow_write => agent_tools::all_tools().iter().map(|s| s.to_string()).collect(),
+        None => agent_tools::READ_TOOLS.iter().map(|s| s.to_string()).collect(),
+    };
+    names
+        .into_iter()
+        .filter(|n| allow_write || !agent_tools::is_write_tool(n))
+        .collect()
+}
+
 /// Build the Anthropic-flavored `tools: [...]` array from the requested
 /// tool list. Strips write-tools when `allow_write` is false.
 fn build_anthropic_tools(req: &ChatRequest) -> Value {
-    let allow_write = req.allow_write.unwrap_or(false);
     // #247 — the default set has to follow `allow_write`. It used to be
     // READ_TOOLS unconditionally, and the filter below can only *remove*
     // entries, never add one — so `write_note` / `append_to_note` were never
@@ -1900,14 +1920,9 @@ fn build_anthropic_tools(req: &ChatRequest) -> Value {
     // chat panel sends `tools: null`, which is exactly this branch; recipes
     // pass an explicit list and so were unaffected, which is why writing
     // worked there and only there.
-    let names: Vec<String> = match &req.tools {
-        Some(v) => v.clone(),
-        None if allow_write => agent_tools::all_tools().iter().map(|s| s.to_string()).collect(),
-        None => agent_tools::READ_TOOLS.iter().map(|s| s.to_string()).collect(),
-    };
+    let names = permitted_tool_names(req);
     let arr: Vec<Value> = names
         .iter()
-        .filter(|n| allow_write || !agent_tools::is_write_tool(n))
         .filter_map(|n| {
             agent_tools::tool_descriptor(n).map(|(desc, schema)| {
                 serde_json::json!({
@@ -1924,7 +1939,6 @@ fn build_anthropic_tools(req: &ChatRequest) -> Value {
 /// OpenAI-flavored tool array — wraps the same schema as
 /// `{"type":"function","function":{...}}`.
 fn build_openai_tools(req: &ChatRequest) -> Value {
-    let allow_write = req.allow_write.unwrap_or(false);
     // #247 — the default set has to follow `allow_write`. It used to be
     // READ_TOOLS unconditionally, and the filter below can only *remove*
     // entries, never add one — so `write_note` / `append_to_note` were never
@@ -1932,14 +1946,9 @@ fn build_openai_tools(req: &ChatRequest) -> Value {
     // chat panel sends `tools: null`, which is exactly this branch; recipes
     // pass an explicit list and so were unaffected, which is why writing
     // worked there and only there.
-    let names: Vec<String> = match &req.tools {
-        Some(v) => v.clone(),
-        None if allow_write => agent_tools::all_tools().iter().map(|s| s.to_string()).collect(),
-        None => agent_tools::READ_TOOLS.iter().map(|s| s.to_string()).collect(),
-    };
+    let names = permitted_tool_names(req);
     let arr: Vec<Value> = names
         .iter()
-        .filter(|n| allow_write || !agent_tools::is_write_tool(n))
         .filter_map(|n| {
             agent_tools::tool_descriptor(n).map(|(desc, schema)| {
                 serde_json::json!({
@@ -2027,6 +2036,7 @@ pub async fn run_chat_anthropic_loop(
         .collect();
 
     let tools = build_anthropic_tools(req);
+    let permitted = permitted_tool_names(req);
     let tools_n = tools.as_array().map(|a| a.len() as u64).unwrap_or(0);
     let mut last_text = String::new();
 
@@ -2136,6 +2146,12 @@ pub async fn run_chat_anthropic_loop(
             }
 
             let (result_value, error_str) = match &workspace {
+                // Not one of the tools this request was offered: refuse it
+                // here, whatever the model was talked into asking for.
+                _ if !permitted.iter().any(|n| n == name) => {
+                    let err = format!("tool `{name}` is not available in this run");
+                    (Value::String(err.clone()), Some(err))
+                }
                 Some(ws) => match agent_tools::dispatch_tool(app, ws, name, args.clone()).await {
                     Ok(v) => (v, None),
                     Err(e) => (Value::String(e.clone()), Some(e)),
@@ -2469,6 +2485,7 @@ pub async fn run_chat_openai_loop(
         .collect();
 
     let tools = build_openai_tools(req);
+    let permitted = permitted_tool_names(req);
     let tools_n = tools.as_array().map(|a| a.len() as u64).unwrap_or(0);
     let mut last_text = String::new();
 
@@ -2591,6 +2608,12 @@ pub async fn run_chat_openai_loop(
             }
 
             let (result_value, error_str) = match &workspace {
+                // Not one of the tools this request was offered: refuse it
+                // here, whatever the model was talked into asking for.
+                _ if !permitted.iter().any(|n| n == name) => {
+                    let err = format!("tool `{name}` is not available in this run");
+                    (Value::String(err.clone()), Some(err))
+                }
                 Some(ws) => match agent_tools::dispatch_tool(app, ws, name, args.clone()).await {
                     Ok(v) => (v, None),
                     Err(e) => (Value::String(e.clone()), Some(e)),
@@ -3067,6 +3090,38 @@ mod tests {
             );
             assert!(!names.is_empty(), "read tools must still be offered");
         }
+    }
+
+    #[test]
+    fn the_loop_may_only_run_tools_the_request_was_offered() {
+        // A recipe that lists its tools: nothing else may run, even with
+        // writing switched on.
+        let listed = Some(vec!["read_note".to_string(), "create_commitment".to_string()]);
+        let permitted = super::permitted_tool_names(&req_with(Some(true), listed));
+        assert_eq!(permitted, ["read_note", "create_commitment"]);
+        for refused in ["write_note", "append_to_note", "create_capture", "set_memory_status"] {
+            assert!(!permitted.iter().any(|n| n == refused), "{refused} must be refused");
+        }
+        // The same list is what the model is offered.
+        let offered = tool_names(&super::build_anthropic_tools(&req_with(
+            Some(true),
+            Some(vec!["read_note".to_string(), "create_commitment".to_string()]),
+        )));
+        assert_eq!(offered, permitted);
+
+        // Writing off: no write tool, whether listed or not.
+        let permitted = super::permitted_tool_names(&req_with(
+            Some(false),
+            Some(vec!["read_note".to_string(), "write_note".to_string()]),
+        ));
+        assert_eq!(permitted, ["read_note"]);
+        let permitted = super::permitted_tool_names(&req_with(None, None));
+        assert!(!permitted.iter().any(|n| super::agent_tools::is_write_tool(n)));
+        assert!(permitted.iter().any(|n| n == "read_note"));
+
+        // The chat panel with writing on gets everything.
+        let permitted = super::permitted_tool_names(&req_with(Some(true), None));
+        assert!(permitted.iter().any(|n| n == "write_note"));
     }
 
     #[test]

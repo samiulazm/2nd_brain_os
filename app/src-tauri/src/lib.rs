@@ -107,6 +107,11 @@ pub mod recipes;
 // in-app cron triggers and run dispatch are desktop-only anyway.
 #[cfg(not(target_os = "android"))]
 pub mod recipe_runner;
+// Prodigy Brain — the on-change trigger: pure decisions and ledger, then
+// the loop that drives them (which needs the recipe runner).
+pub mod on_change;
+#[cfg(not(target_os = "android"))]
+pub mod on_change_runner;
 // v4.0 — bundled recipe cookbook (10+ ready-to-edit YAML templates).
 // Shipped as `include_str!` content compiled into the binary; commands
 // list / preview / install into <workspace>/.solomd/agents/.

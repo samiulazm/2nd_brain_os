@@ -12,8 +12,10 @@ that work. If you just want to install a starter, open **Settings → Recipes �
 
 1. **A recipe is one YAML file** under `<workspace>/.solomd/agents/*.yml`. No build step, no plugin
    manifest. Edit, save, run.
-2. **Every run is sandboxed** on its own AutoGit branch (`agent/<recipe>/<run-id>`). Writes don't
-   touch `main` until you click **Accept** in Settings → Recipes → Pending.
+2. **Every run is sandboxed.** By default a run works on its own AutoGit branch
+   (`agent/<recipe>/<run-id>`) and nothing touches `main` until you click **Accept** in
+   Settings → Recipes → Pending. A recipe that sets `write-mode: zone` writes directly instead,
+   but only inside `brain/` and `inbox/`, and each run can be undone (see "Zone mode" below).
 3. **Read tools are free; write tools are gated** behind `allow-write: true` + a per-run `write-cap`
    (default 5, hard cap 50). The trace view shows every read and every write before you accept.
 
@@ -23,14 +25,15 @@ that work. If you just want to install a starter, open **Settings → Recipes �
 
 ```yaml
 name: Weekly review              # required, displayed in UI
-trigger: schedule                # required: schedule | on-save | on-commit | on-tag-add | manual
-schedule: "0 18 * * SUN"         # required when trigger=schedule (5-field cron, UTC)
-match: "daily/**/*.md"           # required for on-save / on-commit / on-tag-add (glob, workspace-relative)
+trigger: schedule                # required: schedule | on-save | on-commit | on-tag-add | on-change | manual
+schedule: "0 18 * * SUN"         # required when trigger=schedule (5-field cron, local time)
+match: "daily/**/*.md"           # required for on-save / on-commit / on-change (glob, workspace-relative, case-sensitive)
 tag: review-me                   # required for on-tag-add (no leading #)
 prompt: |                        # required: the agent's instructions (multi-line block)
   Read this week's daily/ notes.
   Write weekly/{{date:YYYY-WW}}.md: themes / decisions / open threads.
 allow-write: true                # default false — required if prompt asks for write_note / append_to_note
+write-mode: branch               # branch (default) = review branch + Accept/Reject; zone = direct writes into brain/ and inbox/ with Undo
 write-cap: 5                     # default 5, hard upper bound 50 — refusal bails before any side-effect
 provider: claude                 # optional: claude | openai | anthropic | gemini | ollama | local | …
 model: claude-sonnet-4-6         # optional, falls back to user's default model for the provider
@@ -42,13 +45,12 @@ tools:                           # optional explicit allowlist; default = every 
 
 A few subtleties worth knowing:
 
-- **Cron is UTC**. `0 18 * * SUN` fires at 18:00 UTC on Sunday — that's 02:00 Monday in Beijing,
-  10:00 Saturday in San Francisco. The cron parser accepts the standard 5 fields plus an optional
-  6th (seconds, for testing).
+- **Cron is local time**. `0 18 * * SUN` fires at 18:00 on Sunday on this computer's clock. The
+  cron parser accepts the standard 5 fields plus an optional 6th (seconds, for testing).
 - **Glob is workspace-relative** and uses the same `globset` crate as `gitignore` — `**/*.md` walks
   every folder, `daily/**/*.md` only inside `daily/`.
-- **`tools:` allowlist** is a safety belt: when set, any tool the prompt asks for that's not in the
-  list is refused at dispatch time. Useful for "this recipe should never write" recipes that you
+- **`tools:` allowlist** is a safety belt: when set, any tool the model asks for that's not in the
+  list is refused at dispatch time, and so is any write tool when `allow-write` is off. Useful for "this recipe should never write" recipes that you
   also mark `allow-write: false` for double protection.
 - **`provider: local`** is an alias of `ollama` (kept for forward-compat with future local
   runtimes — see roadmap "Bundled local LLM runtime" → explicitly skipped).
@@ -64,10 +66,11 @@ A few subtleties worth knowing:
 
 | Trigger      | Fires when                                 | Required fields           | Notes |
 |--------------|---------------------------------------------|---------------------------|-------|
-| `schedule`   | Cron expression matches current UTC minute | `schedule:` (cron)        | Cron loop polls every 60s; never double-fires within a minute. |
+| `schedule`   | Cron expression matches the current local minute | `schedule:` (cron)        | Every due recipe runs, one after another. A run missed while the app was closed is caught up once at the next launch. |
 | `on-save`    | A markdown file matching `match:` is saved | `match:` (glob)           | Debounced 800ms; rapid saves coalesce into one run. |
 | `on-commit`  | An AutoGit commit lands and touches `match:` | `match:` (glob)           | Fires once per commit; multiple matched files = one run with `{{files}}` populated. |
 | `on-tag-add` | A note gets `#tag` added that matches `tag:` | `tag:`                    | Detected by diffing the post-save tag list vs the pre-save list. |
+| `on-change`  | A note matching `match:` is created or changed by anything: the editor, a capture, the MCP server, a sync, another app | `match:` (glob), `write-mode: zone` | First run about 30–40 s after the note stops changing; after that at most one run per note every 10 minutes (longer while runs on that note keep failing), and only if the content differs from what the recipe last processed. Never fires for `brain/`, dot-folders, non-Markdown files, or notes over 100 KB. May only write with `create_commitment` / `create_opportunity`, and needs a provider that can call tools (not `ollama` / `local`). If more than 20 notes are waiting at once (a pull, a sync, an import) they are held: skipped until each one changes again. At most 30 runs an hour and 100 a day per vault. Only while the app is open; a change made while it was closed is picked up the next time that note changes. |
 | `manual`     | User clicks **Run now** in Settings → Recipes | (none)                    | The escape hatch — also useful for "test my prompt" cycles. |
 
 ---
@@ -80,7 +83,7 @@ is fine.
 
 | Token             | Resolved to                                                            | Available in        |
 |-------------------|-------------------------------------------------------------------------|---------------------|
-| `{{path}}`        | Workspace-relative path of the triggering file                          | `on-save`, `on-tag-add` |
+| `{{path}}`        | Workspace-relative path of the triggering file                          | `on-save`, `on-tag-add`, `on-change` |
 | `{{files}}`       | Comma-separated list of paths in the triggering commit                 | `on-commit`         |
 | `{{sha}}`         | Short commit SHA                                                        | `on-commit`         |
 | `{{tag}}`         | The `#tag` that was just added (no leading `#`)                         | `on-tag-add`        |
@@ -114,6 +117,10 @@ Read tools are always available; write tools require `allow-write: true`.
 |-------------------|------------------------------------------------------------------|
 | `write_note`      | Create or overwrite a note. `allow_overwrite: true` to overwrite |
 | `append_to_note`  | Append to an existing note (creates a leading newline)           |
+| `create_capture`  | Save a quick note into `inbox/`                                  |
+| `create_commitment` | File a commitment under `brain/commitments/`. A quoted sentence is checked against its source note; a sentence already filed from that note is refused |
+| `create_opportunity` | File an opportunity under `brain/opportunities/`, with the same checks |
+| `set_memory_status` | Mark a commitment or opportunity done, snoozed, dropped, and so on |
 
 Each write call charges the per-run `write-cap`. When the cap is exhausted the next write returns
 an error to the model — the loop continues so the model can wrap up cleanly.
@@ -131,6 +138,14 @@ Every recipe run begins by:
 
 A **rejected** run vanishes — no merge, no leftover commits in your history. An **accepted** run
 fast-forwards `main` and shows up in `git log` like any other commit.
+
+### Zone mode
+
+`write-mode: zone` is for recipes that only file memory or write briefs. Such a run creates no
+branch and needs neither Git nor a clean working tree. Its writes go straight into the vault, but
+only inside `brain/` and `inbox/`; a write anywhere else is refused. Every write is recorded in
+the run folder, and **Undo** on the run in Settings → Recipes takes them back. There is no
+Accept or Reject step. `on-change` recipes must use this mode.
 
 The `write-cap` is enforced *before* dispatch, so a model that asks to write 100 files when the cap
 is 5 will get refusals starting at the 6th call, with no half-applied state.

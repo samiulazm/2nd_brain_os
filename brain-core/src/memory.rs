@@ -1067,6 +1067,56 @@ fn reject_duplicate(workspace: &Path, kind: &str, title: &str, today: i64) -> Re
     Ok(())
 }
 
+/// Refuse an object read from a sentence that was already filed from the
+/// same note, whatever became of the first one.
+///
+/// The title check above only stops a second *live* object. That is right
+/// for something the user types twice ("call Ben" this week and again next
+/// month), but not for an agent that re-reads a note: a recipe triggered by
+/// every change to a daily note sees the same sentence again each time, and
+/// would file the promise again as soon as the user marked it done or let
+/// it go. A sentence in a note is one promise. If it was filed once, it is
+/// recorded, and its status is the user's answer.
+///
+/// Needs both a source and a quote; without them there is nothing to match
+/// on and the title check is all there is. A deleted note leaves no record,
+/// so it does not block.
+fn reject_refiled(
+    workspace: &Path,
+    kind: &str,
+    source: Option<&str>,
+    quote: Option<&str>,
+) -> Result<(), String> {
+    let Some(quote) = quote.map(clean_quote).filter(|q| !q.is_empty()) else {
+        return Ok(());
+    };
+    let Some(source) = source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    // The same note can be named as a path, a stem or a wikilink. Compare
+    // the notes they resolve to, and fall back to the text when a source is
+    // not a note in this vault.
+    let key = |s: &str| match find_note(workspace, s) {
+        Some(path) => rel_of(workspace, &path),
+        None => norm(&as_link(s)),
+    };
+    let wanted_quote = squash(&quote);
+    let wanted_source = key(source);
+    for o in load_objects(workspace, Some(kind)) {
+        let same_quote =
+            fm_str(&o.frontmatter, "source_quote").is_some_and(|q| squash(&q) == wanted_quote);
+        if same_quote
+            && fm_str(&o.frontmatter, "source").is_some_and(|s| key(&s) == wanted_source)
+        {
+            return Err(format!(
+                "already recorded from this sentence: {} (status: {})",
+                o.rel_path, o.status
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Front-matter lines for a note an agent run filed: which run, and that
 /// the user has not confirmed it yet. Briefs label such items "inferred".
 fn push_origin(fm: &mut String, origin: Option<&str>) {
@@ -1104,6 +1154,7 @@ pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<Created,
     }
     let today = today_days();
     reject_duplicate(workspace, "commitment", title, today)?;
+    reject_refiled(workspace, "commitment", c.source, c.source_quote)?;
     let source_verified = check_quote(workspace, c.source, c.source_quote)?;
     let quote = c.source_quote.map(clean_quote).filter(|q| !q.is_empty());
 
@@ -1178,6 +1229,7 @@ pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Create
     }
     let today = today_days();
     reject_duplicate(workspace, "opportunity", title, today)?;
+    reject_refiled(workspace, "opportunity", o.source, o.source_quote)?;
     let source_verified = check_quote(workspace, o.source, o.source_quote)?;
     let quote = o.source_quote.map(clean_quote).filter(|q| !q.is_empty());
 
@@ -1640,6 +1692,79 @@ mod tests {
         set_status(&v, &v.join(&first.path), "done", None).unwrap();
         let again = create_commitment(&v, &promise("Send deck to Anna")).unwrap();
         assert_eq!(again.path, "brain/commitments/send-deck-to-anna-2.md");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_sentence_is_filed_once_whatever_became_of_it() {
+        let v = vault("refile");
+        put(&v, "Daily/2026-12-01.md",
+            "# Monday\n\nI'll send Anna the deck by Friday.\nI will also call Ben about the contract.\n");
+        let from_note = |title: &'static str, source: &'static str, quote: &'static str| NewCommitment {
+            source: Some(source),
+            source_quote: Some(quote),
+            ..promise(title)
+        };
+        let first = create_commitment(
+            &v,
+            &from_note("Send Anna the deck", "Daily/2026-12-01.md", "I'll send Anna the deck by Friday."),
+        )
+        .unwrap();
+
+        // The user sends the deck and marks it done. The note changes and an
+        // agent reads it again. Same sentence, same title: still refused.
+        set_status(&v, &v.join(&first.path), "done", None).unwrap();
+        let err = create_commitment(
+            &v,
+            &from_note("Send Anna the deck", "Daily/2026-12-01.md", "I'll send Anna the deck by Friday."),
+        )
+        .unwrap_err();
+        assert!(err.contains(&first.path) && err.contains("done"), "{err}");
+
+        // Worded differently, the note named as a link, the quote in other
+        // letter case and spacing: it is still the same sentence.
+        let err = create_commitment(
+            &v,
+            &from_note("Deck for Anna", "[[2026-12-01]]", "i'll send  Anna the deck by friday."),
+        )
+        .unwrap_err();
+        assert!(err.contains("already recorded from this sentence"), "{err}");
+
+        // Another sentence in the same note is a different promise.
+        let other = create_commitment(
+            &v,
+            &from_note("Call Ben about the contract", "Daily/2026-12-01.md", "I will also call Ben about the contract."),
+        )
+        .unwrap();
+        assert_eq!(other.source_verified, Some(true));
+
+        // The same words in another note are a new promise too.
+        put(&v, "Daily/2026-12-08.md", "I'll send Anna the deck by Friday.\n");
+        create_commitment(
+            &v,
+            &from_note("Send Anna the deck", "Daily/2026-12-08.md", "I'll send Anna the deck by Friday."),
+        )
+        .unwrap();
+
+        // Opportunities follow the same rule.
+        put(&v, "inbox/clip.md", "Applications for the founder grant close on 15 December.\n");
+        let opp = |title: &'static str| NewOpportunity {
+            title,
+            deadline: None,
+            value: None,
+            effort: None,
+            goal: None,
+            why: None,
+            next_action: None,
+            source: Some("inbox/clip.md"),
+            source_quote: Some("Applications for the founder grant close on 15 December."),
+            confidence: None,
+            origin: None,
+        };
+        let made = create_opportunity(&v, &opp("Founder grant")).unwrap();
+        set_status(&v, &v.join(&made.path), "dismissed", None).unwrap();
+        let err = create_opportunity(&v, &opp("Grant for founders")).unwrap_err();
+        assert!(err.contains(&made.path) && err.contains("dismissed"), "{err}");
         let _ = std::fs::remove_dir_all(&v);
     }
 

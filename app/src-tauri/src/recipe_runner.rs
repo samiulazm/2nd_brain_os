@@ -941,6 +941,27 @@ fn provider_for(recipe: &Recipe) -> String {
     }
 }
 
+/// True when this recipe's provider needs an API key and none is stored.
+///
+/// The on-change loop asks this after a failed run, so that a missing key
+/// parks the recipe (and is looked for again every minute) instead of being
+/// retried on a growing delay. It must resolve the provider the same way
+/// `run_recipe_chat_loop` does below; if the two ever drift apart the only
+/// effect is that the ordinary backoff applies.
+pub(crate) fn key_missing(recipe: &Recipe) -> bool {
+    let provider = provider_for(recipe);
+    let provider = if provider.is_empty() {
+        "anthropic".to_string()
+    } else {
+        provider
+    };
+    let canonical = resolve_provider(&provider).to_string();
+    if canonical == "ollama" || ai_proxy::is_keyless_provider(&canonical) {
+        return false;
+    }
+    ai_proxy::get_api_key(&canonical).is_err()
+}
+
 /// Test-friendly skeleton: do everything `run_recipe` does *up to* the
 /// LLM call — mint id, create branch, open a `RunHandle`, emit
 /// `run_started` + `prompt`. Returns the handle and the meta so the
@@ -1616,9 +1637,15 @@ fn commit_on_branch(
 ///
 /// Schedules are read in the machine's local time zone.
 pub fn spawn_cron_loop(app: AppHandle) {
+    // The on-change trigger has its own loop; start it wherever the
+    // scheduler starts, so it runs exactly where recipes run.
+    super::on_change_runner::spawn_loop(app.clone());
+
     // Schedule bookkeeping lives with the app, not in the vault (see
-    // `recipes::set_schedule_state_dir`).
-    if let Ok(dir) = app.path().app_data_dir() {
+    // `recipes::set_schedule_state_dir`). The same folder resolver as the
+    // note index and the on-change ledger, so a portable install keeps all
+    // three together.
+    if let Ok(dir) = super::portable::app_data_dir(app.path()) {
         recipes::set_schedule_state_dir(dir.join("recipe-schedule"));
     }
     tauri::async_runtime::spawn(async move {

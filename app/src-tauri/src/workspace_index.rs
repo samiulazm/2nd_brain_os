@@ -1468,6 +1468,10 @@ fn handle_event(app: &AppHandle, root: &Path, event: Event) {
             for (path, _) in &ready_paths {
                 let norm = normalize_index_key(path);
                 if norm.is_file() {
+                    // Prodigy Brain: tell the on-change trigger a note was
+                    // created or modified. Only records the path.
+                    #[cfg(not(target_os = "android"))]
+                    super::on_change_runner::note_changed(&norm);
                     if let Ok(idx) = scan_file(&norm) {
                         if let Ok(mut s) = STATE.write() {
                             upsert_entry(&mut s.entries, &norm, idx);

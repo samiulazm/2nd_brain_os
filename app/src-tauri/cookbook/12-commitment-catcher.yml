@@ -1,5 +1,7 @@
 name: Commitment catcher
-trigger: on-save
+# Fires for any change to a matching note, whoever made it: the editor, a
+# capture, the MCP server, a sync. See docs/agents.md.
+trigger: on-change
 match: "{Daily,daily,Inbox,inbox,Meetings,meetings}/**/*.md"
 allow-write: true
 # Write straight into brain/ and inbox/ instead of onto a Git review branch.
@@ -11,7 +13,7 @@ write-cap: 5
 # sentence it quotes.
 tools: [read_note, list_open_loops, create_commitment]
 prompt: |
-  The user just saved {{trigger.path}}. Today is {{date:YYYY-MM-DD}}.
+  The note {{trigger.path}} was added or changed. Today is {{date:YYYY-MM-DD}}.
 
   Read that note with read_note and find commitments: things the user
   promised to do, or things someone else promised the user. Look for

@@ -77,6 +77,11 @@ pub const WRITE_TOOLS: &[&str] = &[
     "set_memory_status",
 ];
 
+/// The only write tools an on-change recipe may hold. Both file a new note
+/// under `brain/`, and nothing under `brain/` ever triggers on-change, so
+/// an on-change run cannot produce a change that triggers on-change.
+pub const ON_CHANGE_WRITE_TOOLS: &[&str] = &["create_commitment", "create_opportunity"];
+
 pub fn read_only_tools() -> Vec<String> {
     KNOWN_TOOLS
         .iter()
@@ -103,6 +108,9 @@ pub enum TriggerKind {
     OnCommit,
     OnTagAdd,
     Manual,
+    /// Any change to a matching note, whoever made it. Fed by the file
+    /// watcher; see `on_change.rs`.
+    OnChange,
 }
 
 impl TriggerKind {
@@ -113,6 +121,7 @@ impl TriggerKind {
             TriggerKind::OnCommit => "on-commit",
             TriggerKind::OnTagAdd => "on-tag-add",
             TriggerKind::Manual => "manual",
+            TriggerKind::OnChange => "on-change",
         }
     }
 }
@@ -509,9 +518,10 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         "on-commit" => TriggerKind::OnCommit,
         "on-tag-add" => TriggerKind::OnTagAdd,
         "manual" => TriggerKind::Manual,
+        "on-change" => TriggerKind::OnChange,
         other => {
             return Err(format!(
-                "recipe '{}': unknown trigger '{other}' (expected one of: schedule, on-save, on-commit, on-tag-add, manual)",
+                "recipe '{}': unknown trigger '{other}' (expected one of: schedule, on-save, on-commit, on-tag-add, on-change, manual)",
                 raw.name
             ))
         }
@@ -531,8 +541,11 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         }
     }
 
-    // on-save / on-commit require a glob.
-    if matches!(trigger, TriggerKind::OnSave | TriggerKind::OnCommit) {
+    // on-save / on-commit / on-change require a glob.
+    if matches!(
+        trigger,
+        TriggerKind::OnSave | TriggerKind::OnCommit | TriggerKind::OnChange
+    ) {
         let g = raw
             .match_glob
             .as_deref()
@@ -608,6 +621,41 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
             ))
         }
     };
+
+    // An on-change recipe is triggered by notes changing, so it must not be
+    // able to change a note that triggers it. Two rules make a loop
+    // impossible by construction, rather than by bookkeeping at run time:
+    //   - it writes directly into the agent zone, never on a review branch
+    //     (a branch run refuses a vault with uncommitted changes, and a note
+    //     that has just changed is exactly that, so it would never start);
+    //   - its only write tools are the ones that file under brain/.
+    if trigger == TriggerKind::OnChange {
+        if write_mode != WriteMode::Zone {
+            return Err(format!(
+                "recipe '{}': on-change trigger requires `write-mode: zone`",
+                raw.name
+            ));
+        }
+        if let Some(bad) = tools.iter().find(|t| {
+            WRITE_TOOLS.contains(&t.as_str()) && !ON_CHANGE_WRITE_TOOLS.contains(&t.as_str())
+        }) {
+            return Err(format!(
+                "recipe '{}': an on-change recipe may only write with {} (found `{bad}`). List `tools:` explicitly.",
+                raw.name,
+                ON_CHANGE_WRITE_TOOLS.join(" / ")
+            ));
+        }
+        // The Ollama path is a plain text chat: no tool is ever called, the
+        // run still ends "ok", and on-change would then record every note
+        // as processed with nothing filed. Refuse the combination outright.
+        let provider = raw.provider.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        if provider == "ollama" || provider == "local" {
+            return Err(format!(
+                "recipe '{}': on-change needs a provider that can call tools; `provider: {provider}` is text-only. Use a cloud provider, or `openai-compat` for a local server.",
+                raw.name
+            ));
+        }
+    }
 
     Ok(Recipe {
         name: raw.name,
@@ -1106,6 +1154,116 @@ tools:
 "#;
         let r = parse_recipe(yaml, None).expect("parse");
         assert_eq!(r.write_cap, WRITE_CAP_MAX);
+    }
+
+    #[test]
+    fn parse_on_change() {
+        let good = "name: Catcher\ntrigger: on-change\nmatch: \"{Daily,inbox}/**/*.md\"\nallow-write: true\nwrite-mode: zone\ntools: [read_note, list_open_loops, create_commitment]\nprompt: x\n";
+        let r = parse_recipe(good, None).expect("valid on-change recipe");
+        assert_eq!(r.trigger, TriggerKind::OnChange);
+        assert_eq!(r.trigger.as_str(), "on-change");
+        let m = r.compiled_match().expect("glob");
+        assert!(m.is_match("inbox/x.md"));
+        assert!(m.is_match("Daily/2026/x.md"));
+        assert!(!m.is_match("weekly/x.md"));
+        // The trigger survives a round trip through YAML.
+        assert_eq!(
+            parse_recipe(&recipe_to_yaml(&r), None).unwrap().trigger,
+            TriggerKind::OnChange
+        );
+
+        // It needs a glob, like every path-based trigger.
+        let err = parse_recipe(
+            "name: C\ntrigger: on-change\nwrite-mode: zone\nprompt: x\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("requires `match:`"), "{err}");
+
+        // It must write directly into the agent zone.
+        for mode in ["", "write-mode: branch\n"] {
+            let err = parse_recipe(
+                &format!("name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\n{mode}prompt: x\n"),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("write-mode: zone"), "{err}");
+        }
+
+        // Its write tools are limited to the ones that file under brain/.
+        for tool in ["write_note", "append_to_note", "create_capture", "set_memory_status"] {
+            let err = parse_recipe(
+                &format!("name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nallow-write: true\nwrite-mode: zone\ntools: [read_note, {tool}]\nprompt: x\n"),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains(tool), "{tool}: {err}");
+        }
+        // With no tools listed, a writing recipe would get every tool.
+        let err = parse_recipe(
+            "name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nallow-write: true\nwrite-mode: zone\nprompt: x\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("List `tools:` explicitly"), "{err}");
+
+        // Both filing tools are allowed, and so is a read-only recipe.
+        assert!(parse_recipe(
+            "name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nallow-write: true\nwrite-mode: zone\ntools: [read_note, create_commitment, create_opportunity]\nprompt: x\n",
+            None
+        )
+        .is_ok());
+        assert!(parse_recipe(
+            "name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nwrite-mode: zone\nprompt: x\n",
+            None
+        )
+        .is_ok());
+
+        // A text-only provider would mark notes processed with nothing filed.
+        for provider in ["ollama", "local", "Ollama"] {
+            let err = parse_recipe(
+                &format!("name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nwrite-mode: zone\nprovider: {provider}\nprompt: x\n"),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("text-only"), "{provider}: {err}");
+        }
+        assert!(parse_recipe(
+            "name: C\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nwrite-mode: zone\nprovider: openai-compat\nprompt: x\n",
+            None
+        )
+        .is_ok());
+
+        // The other triggers are not affected by the on-change rules.
+        assert!(parse_recipe(
+            "name: C\ntrigger: on-save\nmatch: \"inbox/**/*.md\"\nallow-write: true\nprompt: x\n",
+            None
+        )
+        .is_ok());
+
+        let err = parse_recipe("name: C\ntrigger: on-chnage\nprompt: x\n", None).unwrap_err();
+        assert!(err.contains("on-change"), "the unknown-trigger message lists it: {err}");
+    }
+
+    #[test]
+    fn the_bundled_commitment_catcher_is_an_on_change_recipe() {
+        let r = parse_recipe(include_str!("../cookbook/12-commitment-catcher.yml"), None)
+            .expect("bundled catcher parses");
+        assert_eq!(r.trigger, TriggerKind::OnChange);
+        assert_eq!(r.write_mode, WriteMode::Zone);
+        let m = r.compiled_match().expect("glob");
+        // A capture from the endpoint lands directly in the inbox folder.
+        assert!(m.is_match("inbox/20261130-1412-call-anna.md"));
+        assert!(m.is_match("Daily/2026-11-30.md"));
+        assert!(!m.is_match("brain/commitments/send-deck.md"));
+        // The prompt names the changed note.
+        let prompt = r.resolved_prompt(&TriggerCtx {
+            workspace: PathBuf::from("/vault"),
+            trigger_path: Some("inbox/x.md".into()),
+            ..Default::default()
+        });
+        assert!(prompt.contains("inbox/x.md"), "{prompt}");
+        assert!(!prompt.contains("{{"), "{prompt}");
     }
 
     #[test]
