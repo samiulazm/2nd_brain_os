@@ -57,8 +57,25 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "write_note",
     "append_to_note",
     "read_agent_trace",
+    // Prodigy Brain memory tools — implemented in `brain_tools.rs`.
+    "list_open_loops",
+    "list_opportunities",
+    "get_goal_context",
+    "build_context_pack",
+    "create_capture",
+    "create_commitment",
+    "create_opportunity",
+    "set_memory_status",
 ];
-pub const WRITE_TOOLS: &[&str] = &["write_note", "append_to_note"];
+pub const WRITE_TOOLS: &[&str] = &[
+    "write_note",
+    "append_to_note",
+    // Prodigy Brain memory tools — implemented in `brain_tools.rs`.
+    "create_capture",
+    "create_commitment",
+    "create_opportunity",
+    "set_memory_status",
+];
 
 pub fn read_only_tools() -> Vec<String> {
     KNOWN_TOOLS

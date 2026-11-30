@@ -32,17 +32,18 @@
 //! | goal        | status (active/paused/done), horizon, why                           |
 //! | person      | last_contact                                                        |
 //!
-//! Dates are ISO `YYYY-MM-DD`, compared as calendar days in UTC.
+//! Dates are ISO `YYYY-MM-DD`, compared as calendar days in the user's
+//! local time zone.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use once_cell::sync::Lazy;
 use regex_lite::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::workspace;
+use crate::vault as workspace;
 
 /// Folder (relative to the workspace) that the write tools create objects in.
 pub const BRAIN_DIR: &str = "brain";
@@ -100,16 +101,20 @@ pub fn format_date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+#[cfg(test)]
 fn now_secs() -> u64 {
-    SystemTime::now()
+    std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-/// Today's date in UTC, as days since the epoch.
+/// Today's date where the user is, as days since the epoch. Local time, so
+/// "overdue" flips at the user's midnight, not at midnight UTC.
 pub fn today_days() -> i64 {
-    (now_secs() / 86_400) as i64
+    let today = chrono::Local::now().date_naive();
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch is a valid date");
+    today.signed_duration_since(epoch).num_days()
 }
 
 // ---------------------------------------------------------------------------
@@ -885,22 +890,198 @@ pub fn create_capture(workspace: &Path, c: &NewCapture) -> Result<String, String
     write_new(workspace, INBOX_DIR, &format!("{today}-{}", slugify(&title)), &body)
 }
 
+/// What a create call returns.
+#[derive(Debug, Clone, Serialize)]
+pub struct Created {
+    /// Workspace-relative path of the new note.
+    pub path: String,
+    /// `true` when `source_quote` was found word for word in the source
+    /// note. `false` when a quote was given but the source is not a note in
+    /// the vault (an email, a call), so it could not be checked. Absent
+    /// when no quote was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_verified: Option<bool>,
+}
+
+/// A name as a wikilink. A file path loses its Markdown extension, because
+/// that is how the editor writes and resolves links: `Daily/2026-12-01.md`
+/// becomes `[[Daily/2026-12-01]]`.
+fn as_link(s: &str) -> String {
+    let t = strip_link(s).replace('\\', "/");
+    let lower = t.to_lowercase();
+    let t = [".md", ".markdown", ".mdown"]
+        .iter()
+        .find(|ext| lower.ends_with(*ext))
+        .map(|ext| t[..t.len() - ext.len()].to_string())
+        .unwrap_or(t);
+    format!("[[{t}]]")
+}
+
+/// Resolve a path the caller supplied to an existing note inside the
+/// workspace. Rejects `..`, and anything that ends up outside once symlinks
+/// are followed (the comparison is made on canonical paths).
+pub fn resolve_existing(workspace: &Path, input: &str) -> Result<PathBuf, String> {
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace not accessible: {e}"))?;
+    let shown = input.trim();
+    let raw = Path::new(shown);
+    if shown.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    // Checked on the text as well as on the parsed components: on Windows a
+    // verbatim path is not normalised, so `..` in it is an ordinary name.
+    if shown.split(['/', '\\']).any(|segment| segment == "..")
+        || raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("path traversal (..) is not allowed".into());
+    }
+    let candidate = if raw.is_absolute() { raw.to_path_buf() } else { ws.join(raw) };
+    let canon = candidate
+        .canonicalize()
+        .map_err(|_| format!("note not found: {shown}"))?;
+    if !canon.starts_with(&ws) {
+        return Err(format!("{shown} is outside the workspace"));
+    }
+    Ok(canon)
+}
+
+/// Find a note by the name an agent or a wikilink would use for it: a
+/// workspace-relative path (with or without `.md`), or just the file stem.
+/// An exact path wins over a stem match.
+fn find_note(workspace: &Path, name: &str) -> Option<PathBuf> {
+    let wanted = strip_link(name).replace('\\', "/").to_lowercase();
+    let wanted = wanted.strip_suffix(".md").unwrap_or(&wanted).to_string();
+    let wanted_stem = norm(wanted.rsplit('/').next().unwrap_or(&wanted));
+    if wanted_stem.is_empty() {
+        return None;
+    }
+    let mut by_stem: Option<PathBuf> = None;
+    for path in workspace::walk_markdown_files(workspace) {
+        let rel = rel_of(workspace, &path).to_lowercase();
+        let rel_no_ext = rel.rsplit_once('.').map(|(a, _)| a).unwrap_or(&rel);
+        if rel_no_ext == wanted {
+            return Some(path);
+        }
+        if by_stem.is_none() {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if norm(stem) == wanted_stem {
+                by_stem = Some(path);
+            }
+        }
+    }
+    by_stem
+}
+
+/// Text reduced to what matters for "is this sentence in that note":
+/// lower case, single spaces, straight quotes, no Markdown emphasis marks.
+fn squash(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for c in s.chars() {
+        let c = match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            other => other,
+        };
+        if matches!(c, '*' | '_' | '`' | '~') {
+            continue;
+        }
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// A quote as it should be stored: one line, no leading `>`.
+fn clean_quote(q: &str) -> String {
+    q.trim()
+        .trim_start_matches('>')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Check that a quoted sentence really is in the note it is said to come
+/// from. This is the guard against an agent filing a promise nobody made.
+///
+/// - `Ok(None)`: no quote was given, nothing to check.
+/// - `Ok(Some(true))`: the sentence is in the source note.
+/// - `Ok(Some(false))`: the source is not a note in this vault, so the
+///   sentence could not be checked. The caller records that.
+/// - `Err`: the source note exists and does not contain the sentence.
+pub fn check_quote(
+    workspace: &Path,
+    source: Option<&str>,
+    quote: Option<&str>,
+) -> Result<Option<bool>, String> {
+    let Some(quote) = quote.map(clean_quote).filter(|q| !q.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(source) = source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("source_quote needs `source`: name the note the sentence came from".into());
+    };
+    let needle = squash(&quote);
+    if needle.chars().count() < 8 {
+        return Err("source_quote is too short to check; quote the whole sentence".into());
+    }
+    let Some(path) = find_note(workspace, source) else {
+        return Ok(Some(false));
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if squash(&raw).contains(&needle) {
+        Ok(Some(true))
+    } else {
+        Err(format!(
+            "the quoted sentence was not found in {}. Quote the source note word for word, or leave source_quote out.",
+            rel_of(workspace, &path)
+        ))
+    }
+}
+
+/// Refuse a second live object of the same kind with the same title, so an
+/// agent that reads the same note twice does not file the same thing twice.
+fn reject_duplicate(workspace: &Path, kind: &str, title: &str, today: i64) -> Result<(), String> {
+    let wanted = norm(title);
+    for o in load_objects(workspace, Some(kind)) {
+        if norm(&o.title) != wanted {
+            continue;
+        }
+        let live = match kind {
+            "commitment" => commitment_is_open(&o, today) || o.status == "snoozed",
+            _ => !matches!(o.status.as_str(), "acted" | "expired" | "dismissed"),
+        };
+        if live {
+            return Err(format!("already recorded: {}", o.rel_path));
+        }
+    }
+    Ok(())
+}
+
 pub struct NewCommitment<'a> {
     pub title: &'a str,
     pub due: Option<&'a str>,
     pub person: Option<&'a str>,
     pub goal: Option<&'a str>,
     pub source: Option<&'a str>,
+    /// The sentence the commitment was read from, word for word.
+    pub source_quote: Option<&'a str>,
     pub notes: Option<&'a str>,
     pub confidence: Option<f64>,
+    /// True when someone else owes the user: the note gets status `waiting`.
+    pub waiting: bool,
 }
 
-fn as_link(s: &str) -> String {
-    let t = strip_link(s);
-    format!("[[{t}]]")
-}
-
-pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<String, String> {
+pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<Created, String> {
     let title = c.title.trim();
     if title.is_empty() {
         return Err("title must not be empty".into());
@@ -910,10 +1091,16 @@ pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<String, 
             return Err(format!("due must be YYYY-MM-DD, got {d:?}"));
         }
     }
-    let today = format_date(today_days());
+    let today = today_days();
+    reject_duplicate(workspace, "commitment", title, today)?;
+    let source_verified = check_quote(workspace, c.source, c.source_quote)?;
+    let quote = c.source_quote.map(clean_quote).filter(|q| !q.is_empty());
+
+    let status = if c.waiting { "waiting" } else { "open" };
     let mut fm = format!(
-        "---\ntype: commitment\ntitle: {}\nstatus: open\ncreated: {today}\n",
-        yaml_str(title)
+        "---\ntype: commitment\ntitle: {}\nstatus: {status}\ncreated: {}\n",
+        yaml_str(title),
+        format_date(today)
     );
     if let Some(d) = c.due {
         fm.push_str(&format!("due: {}\n", &d.trim()[..10]));
@@ -923,15 +1110,100 @@ pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<String, 
             fm.push_str(&format!("{key}: {}\n", yaml_str(&as_link(v))));
         }
     }
+    if let Some(q) = &quote {
+        fm.push_str(&format!("source_quote: {}\n", yaml_str(q)));
+    }
     if let Some(conf) = c.confidence {
         fm.push_str(&format!("confidence: {}\n", conf.clamp(0.0, 1.0)));
     }
     fm.push_str("---\n\n");
+
     let mut body = format!("{fm}# {title}\n");
+    if let Some(q) = &quote {
+        body.push_str(&format!("\n> {q}\n"));
+    }
     if let Some(n) = c.notes.map(str::trim).filter(|n| !n.is_empty()) {
         body.push_str(&format!("\n{n}\n"));
     }
-    write_new(workspace, &format!("{BRAIN_DIR}/commitments"), &slugify(title), &body)
+    let path = write_new(workspace, &format!("{BRAIN_DIR}/commitments"), &slugify(title), &body)?;
+    Ok(Created { path, source_verified })
+}
+
+pub struct NewOpportunity<'a> {
+    pub title: &'a str,
+    pub deadline: Option<&'a str>,
+    /// Upside if it works out, 1-10.
+    pub value: Option<f64>,
+    /// Work needed to act on it, 1-10.
+    pub effort: Option<f64>,
+    pub goal: Option<&'a str>,
+    pub why: Option<&'a str>,
+    pub next_action: Option<&'a str>,
+    pub source: Option<&'a str>,
+    /// The sentence the opportunity was read from, word for word.
+    pub source_quote: Option<&'a str>,
+    pub confidence: Option<f64>,
+}
+
+pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Created, String> {
+    let title = o.title.trim();
+    if title.is_empty() {
+        return Err("title must not be empty".into());
+    }
+    if let Some(d) = o.deadline {
+        if parse_date(d).is_none() {
+            return Err(format!("deadline must be YYYY-MM-DD, got {d:?}"));
+        }
+    }
+    for (name, v) in [("value", o.value), ("effort", o.effort)] {
+        if let Some(n) = v {
+            if !(1.0..=10.0).contains(&n) {
+                return Err(format!("{name} must be between 1 and 10, got {n}"));
+            }
+        }
+    }
+    let today = today_days();
+    reject_duplicate(workspace, "opportunity", title, today)?;
+    let source_verified = check_quote(workspace, o.source, o.source_quote)?;
+    let quote = o.source_quote.map(clean_quote).filter(|q| !q.is_empty());
+
+    let mut fm = format!(
+        "---\ntype: opportunity\ntitle: {}\nstatus: active\ncreated: {}\n",
+        yaml_str(title),
+        format_date(today)
+    );
+    if let Some(d) = o.deadline {
+        fm.push_str(&format!("deadline: {}\n", &d.trim()[..10]));
+    }
+    for (key, v) in [("value", o.value), ("effort", o.effort)] {
+        if let Some(n) = v {
+            fm.push_str(&format!("{key}: {n}\n"));
+        }
+    }
+    for (key, value) in [("goal", o.goal), ("source", o.source)] {
+        if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            fm.push_str(&format!("{key}: {}\n", yaml_str(&as_link(v))));
+        }
+    }
+    for (key, value) in [("why", o.why), ("next_action", o.next_action)] {
+        if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            fm.push_str(&format!("{key}: {}\n", yaml_str(v)));
+        }
+    }
+    if let Some(q) = &quote {
+        fm.push_str(&format!("source_quote: {}\n", yaml_str(q)));
+    }
+    if let Some(conf) = o.confidence {
+        fm.push_str(&format!("confidence: {}\n", conf.clamp(0.0, 1.0)));
+    }
+    fm.push_str("---\n\n");
+
+    let mut body = format!("{fm}# {title}\n");
+    if let Some(q) = &quote {
+        body.push_str(&format!("\n> {q}\n"));
+    }
+    let path = write_new(workspace, &format!("{BRAIN_DIR}/opportunities"), &slugify(title), &body)?;
+    Ok(Created { path, source_verified })
 }
 
 /// Statuses each kind accepts in `set_status`.
@@ -1204,6 +1476,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&v);
     }
 
+    fn promise(title: &'static str) -> NewCommitment<'static> {
+        NewCommitment {
+            title,
+            due: None,
+            person: None,
+            goal: None,
+            source: None,
+            source_quote: None,
+            notes: None,
+            confidence: None,
+            waiting: false,
+        }
+    }
+
     #[test]
     fn capture_and_commitment_are_written_without_overwriting() {
         let v = vault("write");
@@ -1221,26 +1507,165 @@ mod tests {
         assert_eq!(fm["title"], "Call Dee about the podcast: \"soon\"");
         assert!(body.contains("Call Dee"));
 
-        let rel = create_commitment(&v, &NewCommitment {
-            title: "Send deck to Anna",
+        let made = create_commitment(&v, &NewCommitment {
             due: Some("2026-12-05"),
             person: Some("Anna"),
             goal: Some("[[Launch beta]]"),
-            source: None,
             notes: Some("Promised on the call."),
             confidence: Some(0.9),
+            ..promise("Send deck to Anna")
         }).unwrap();
-        assert_eq!(rel, "brain/commitments/send-deck-to-anna.md");
+        assert_eq!(made.path, "brain/commitments/send-deck-to-anna.md");
+        assert_eq!(made.source_verified, None);
         let loops = open_loops(&v, today(), &LoopFilter::default());
         assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].status, "open");
         assert_eq!(loops[0].due.as_deref(), Some("2026-12-05"));
         assert_eq!(loops[0].person.as_deref(), Some("Anna"));
         assert_eq!(loops[0].goal.as_deref(), Some("Launch beta"));
 
-        assert!(create_commitment(&v, &NewCommitment {
-            title: "Bad date", due: Some("tomorrow"), person: None, goal: None, source: None, notes: None, confidence: None,
-        }).is_err());
+        let owed = create_commitment(&v, &NewCommitment { waiting: true, ..promise("Ben sends the contract") }).unwrap();
+        let raw = std::fs::read_to_string(v.join(&owed.path)).unwrap();
+        assert!(raw.contains("status: waiting"));
+
+        assert!(create_commitment(&v, &NewCommitment { due: Some("tomorrow"), ..promise("Bad date") }).is_err());
         assert!(create_capture(&v, &NewCapture { content: "  ", title: None, source: None, tags: &[] }).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_quoted_source_is_checked_word_for_word() {
+        let v = vault("quote");
+        put(&v, "Daily/2026-12-01.md",
+            "# Monday\n\n- Call with Anna. I'll send **Anna** the deck\n  by Friday.\n");
+
+        // Found, ignoring emphasis marks, the line break and letter case.
+        let ok = create_commitment(&v, &NewCommitment {
+            source: Some("[[2026-12-01]]"),
+            source_quote: Some("i'll send Anna the deck by Friday."),
+            ..promise("Send deck")
+        }).unwrap();
+        assert_eq!(ok.source_verified, Some(true));
+        let raw = std::fs::read_to_string(v.join(&ok.path)).unwrap();
+        let (fm, body) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["source_quote"], "i'll send Anna the deck by Friday.");
+        assert_eq!(fm["source"], "[[2026-12-01]]");
+        assert!(body.contains("\n> i'll send Anna the deck by Friday.\n"));
+
+        // An invented sentence is refused and nothing is written.
+        let err = create_commitment(&v, &NewCommitment {
+            source: Some("Daily/2026-12-01.md"),
+            source_quote: Some("I will wire Anna ten thousand dollars"),
+            ..promise("Wire money")
+        }).unwrap_err();
+        assert!(err.contains("not found in Daily/2026-12-01.md"), "{err}");
+        assert!(!v.join("brain/commitments/wire-money.md").exists());
+
+        // The source is not a note in the vault (an email, say): recorded,
+        // and flagged as unverified.
+        let ext = create_commitment(&v, &NewCommitment {
+            source: Some("Email from Ben"),
+            source_quote: Some("Please send the contract by Tuesday"),
+            ..promise("Send contract")
+        }).unwrap();
+        assert_eq!(ext.source_verified, Some(false));
+
+        // A quote with no source cannot be checked, so it is refused.
+        assert!(create_commitment(&v, &NewCommitment {
+            source_quote: Some("Please send the contract by Tuesday"),
+            ..promise("No source")
+        }).is_err());
+        // Too short to mean anything.
+        assert!(create_commitment(&v, &NewCommitment {
+            source: Some("[[2026-12-01]]"),
+            source_quote: Some("deck"),
+            ..promise("Short quote")
+        }).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn links_are_written_the_way_the_editor_writes_them() {
+        assert_eq!(as_link("Anna"), "[[Anna]]");
+        assert_eq!(as_link("[[Launch beta|the beta]]"), "[[Launch beta]]");
+        assert_eq!(as_link("Daily/2026-12-01.md"), "[[Daily/2026-12-01]]");
+        assert_eq!(as_link("Daily\\2026-12-01.MD"), "[[Daily/2026-12-01]]");
+        assert_eq!(as_link("Email from Ben"), "[[Email from Ben]]");
+    }
+
+    #[test]
+    fn the_same_promise_is_not_filed_twice() {
+        let v = vault("dup");
+        let first = create_commitment(&v, &promise("Send deck to Anna")).unwrap();
+        let err = create_commitment(&v, &promise("send deck to anna!")).unwrap_err();
+        assert!(err.contains(&first.path), "{err}");
+
+        // Once it is done, the same promise can be made again.
+        set_status(&v, &v.join(&first.path), "done", None).unwrap();
+        let again = create_commitment(&v, &promise("Send deck to Anna")).unwrap();
+        assert_eq!(again.path, "brain/commitments/send-deck-to-anna-2.md");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn opportunities_can_be_created_and_are_then_ranked() {
+        let v = vault("newopp");
+        let now = today_days();
+        let deadline = format_date(now + 2);
+        let new = |title: &'static str| NewOpportunity {
+            title,
+            deadline: None,
+            value: None,
+            effort: None,
+            goal: None,
+            why: None,
+            next_action: None,
+            source: None,
+            source_quote: None,
+            confidence: None,
+        };
+        let made = create_opportunity(&v, &NewOpportunity {
+            deadline: Some(&deadline),
+            value: Some(8.0),
+            effort: Some(4.0),
+            goal: Some("Launch beta"),
+            why: Some("Funding: and \"network\""),
+            next_action: Some("Draft outline"),
+            confidence: Some(0.7),
+            ..new("Founder grant")
+        }).unwrap();
+        assert_eq!(made.path, "brain/opportunities/founder-grant.md");
+
+        let live = opportunities(&v, now, &OpportunityFilter::default());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].score, 9.0); // 8 - 4/2 + 3 (deadline in 2 days)
+        assert_eq!(live[0].why.as_deref(), Some("Funding: and \"network\""));
+        assert_eq!(live[0].next_action.as_deref(), Some("Draft outline"));
+        assert_eq!(live[0].goal.as_deref(), Some("Launch beta"));
+        assert_eq!(live[0].confidence, Some(0.7));
+
+        assert!(create_opportunity(&v, &new("Founder grant")).unwrap_err().contains("already recorded"));
+        assert!(create_opportunity(&v, &NewOpportunity { value: Some(11.0), ..new("Too big") }).is_err());
+        assert!(create_opportunity(&v, &NewOpportunity { deadline: Some("soon"), ..new("Vague") }).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn resolve_existing_stays_inside_the_workspace() {
+        let v = vault("resolve");
+        put(&v, "brain/goals/g.md", "---\ntype: goal\n---\n# G\n");
+        assert!(resolve_existing(&v, "brain/goals/g.md").is_ok());
+        assert!(resolve_existing(&v, "  brain/goals/g.md ").is_ok());
+        assert!(resolve_existing(&v, "../outside.md").is_err());
+        assert!(resolve_existing(&v, "brain/goals/missing.md").is_err());
+        assert!(resolve_existing(&v, "").is_err());
+
+        let outside = std::env::temp_dir().join(format!("prodigy-outside-{}.md", std::process::id()));
+        std::fs::write(&outside, "x").unwrap();
+        let err = resolve_existing(&v, outside.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("outside the workspace"), "{err}");
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&v);
     }
 

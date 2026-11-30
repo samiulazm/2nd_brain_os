@@ -141,8 +141,21 @@ pub const READ_TOOLS: &[&str] = &[
     "autogit_log",
     "autogit_diff",
     "read_agent_trace",
+    // Prodigy Brain memory tools — implemented in `brain_tools.rs`.
+    "list_open_loops",
+    "list_opportunities",
+    "get_goal_context",
+    "build_context_pack",
 ];
-pub const WRITE_TOOLS: &[&str] = &["write_note", "append_to_note"];
+pub const WRITE_TOOLS: &[&str] = &[
+    "write_note",
+    "append_to_note",
+    // Prodigy Brain memory tools — implemented in `brain_tools.rs`.
+    "create_capture",
+    "create_commitment",
+    "create_opportunity",
+    "set_memory_status",
+];
 
 pub fn all_tools() -> Vec<&'static str> {
     READ_TOOLS.iter().chain(WRITE_TOOLS.iter()).copied().collect()
@@ -271,7 +284,8 @@ pub fn tool_descriptor(name: &str) -> Option<(&'static str, Value)> {
                 }
             }),
         ),
-        _ => return None,
+        // Not one of the note tools: the memory tools describe themselves.
+        other => return super::brain_tools::descriptor(other),
     };
     Some((desc, schema))
 }
@@ -1148,7 +1162,10 @@ pub fn dispatch_tool_inner(workspace: &Path, tool: &str, args: Value) -> Result<
         "write_note" => tool_write_note(workspace, &args),
         "append_to_note" => tool_append_to_note(workspace, &args),
         "read_agent_trace" => tool_read_agent_trace(workspace, &args),
-        other => Err(format!("unknown tool: {other}")),
+        // Not one of the note tools: try the memory tools. The write-cap
+        // charge above has already run for the ones that write.
+        other => super::brain_tools::dispatch(workspace, other, &args)
+            .unwrap_or_else(|| Err(format!("unknown tool: {other}"))),
     }
 }
 

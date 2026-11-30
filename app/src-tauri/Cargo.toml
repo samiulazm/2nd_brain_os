@@ -158,6 +158,8 @@ cron = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 globset = "0.4"
 hex = "0.4"
+# Prodigy Brain memory layer, shared with the MCP server (see brain_tools.rs).
+brain-core = { path = "../../brain-core" }
 tauri-plugin-deep-link = "2"
 tauri-plugin-fs = "2.5.1"
 

@@ -4,38 +4,51 @@ trigger: schedule
 schedule: "30 7 * * *"
 allow-write: true
 write-cap: 1
-tools: [list_notes, read_note, search, write_note]
+tools: [list_open_loops, list_opportunities, get_goal_context, list_notes, read_note, search, write_note]
 prompt: |
   Today is {{date:YYYY-MM-DD}}. Write the user's daily brief: the few things
   that matter today, not a dashboard.
 
-  Gather:
-    - Commitments: read every note under brain/commitments/ whose front
-      matter status is open or waiting (or snoozed with snooze_until on or
-      before today).
-    - Opportunities: read every note under brain/opportunities/ whose
-      status is active. Rank by value minus half the effort, plus 3 / 2 / 1
-      if the deadline is within 3 / 7 / 14 days.
-    - Goals: read the notes under brain/goals/ with status active.
-    - People: from the commitments, note who the user owes something to.
-    - One older note worth resurfacing: use search with a goal's key words
-      and pick a note not edited in the last 30 days.
+  Gather with the memory tools. They do the sorting and ranking, so do not
+  re-rank or read every note yourself:
+    1. list_open_loops: open commitments, soonest first, with overdue and
+       days_until_due already worked out.
+    2. list_opportunities: live opportunities, best first, with score and
+       days_left.
+    3. list_notes with folder brain/goals, then get_goal_context for the
+       goal the user has worked on most recently.
+    4. One older note worth another look: search for that goal's key words
+       and pick a note that is not a commitment or opportunity.
 
-  Write brain/briefs/{{date:YYYY-MM-DD}}.md as one new file with these
-  sections, in this order, using level-2 headings:
+  Write brain/briefs/{{date:YYYY-MM-DD}}.md as one new file. Use these
+  level-2 headings, in this order, with one item under each. Leave a
+  heading out entirely when there is nothing for it:
 
-    ## Top 3 today
-    ## At risk          (commitments overdue or due within 2 days)
-    ## Time-sensitive opportunities
-    ## People to follow up with
-    ## One idea worth another look
-    ## Goal check       (one goal, one honest sentence on whether this
-                         week's commitments are moving it)
+    ## One thing not to miss
+       The most overdue commitment, or the one due soonest, or an
+       opportunity closing within 3 days.
+    ## A promise you made
+       The next open commitment to a person.
+    ## Closing soon
+       The best-scored opportunity with a deadline in the next 14 days.
+    ## Someone to follow up with
+       A person the user owes something to, and what.
+    ## For your main goal
+       One small action that moves the goal, taken from its context.
+    ## Safe to let go
+       The oldest open commitment with no due date and no goal. Suggest
+       dropping it; the user decides.
+
+  Each item is two lines: what it is, then "Smallest next step:" and a step
+  that takes five minutes or less. End each item with its source as a
+  wikilink, for example ([[send-deck-to-anna]]).
 
   Rules:
-    - Every bullet ends with its source as a wikilink, e.g. ([[send-deck]]).
-    - At most 3 bullets per section. Leave a section out if it is empty.
-    - State dates plainly ("due Friday 5 Dec, 2 days late"). No guilt, no
-      exclamation marks, no motivational language.
-    - Only use what is in the notes. Do not invent tasks, people or dates.
-    - If there is nothing to report, write a two-line brief that says so.
+    - Only use what the tools returned. Do not invent tasks, people or
+      dates.
+    - State dates plainly: "due Friday 5 Dec", "2 days past its date".
+    - No guilt and no exclamation marks. Never write "you failed", "you
+      are behind", "you forgot" or "overdue again". Prefer "this is close
+      to slipping" and "still recoverable".
+    - Mark anything with confidence below 0.8 as "(inferred)".
+    - If the tools return nothing, write a two-line brief that says so.

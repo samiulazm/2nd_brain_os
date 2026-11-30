@@ -17,6 +17,9 @@ name = "solomd-mcp"
 path = "src/main.rs"
 
 [dependencies]
+# Prodigy Brain memory layer, shared with the desktop app.
+brain-core = { path = "../brain-core" }
+
 # MCP SDK — current 1.x line. server + macros + stdio transport.
 # v4.5: also `server-side-http` so we can offer a Streamable HTTP transport
 # alongside stdio. Stdio stays the default; HTTP is opt-in via --transport

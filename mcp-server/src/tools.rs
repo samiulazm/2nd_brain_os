@@ -1,8 +1,8 @@
 //! MCP tool definitions + handlers.
 //!
-//! All twenty-three tools live here: the sixteen note tools plus the seven
-//! Prodigy Brain memory tools backed by `memory.rs`. The ones that write to
-//! disk (`write_note`, `create_capture`, `create_commitment`, `set_memory_status`,
+//! All twenty-four tools live here: the sixteen note tools plus the eight
+//! Prodigy Brain memory tools backed by the `brain-core` crate. The ones that write to
+//! disk (`write_note`, `create_capture`, `create_commitment`, `create_opportunity`, `set_memory_status`,
 //! `append_to_note`, `autogit_rollback`, `export_note`) are gated by
 //! `allow_write` — when false they return an error explaining how to enable
 //! them, and they are still listed so clients see consistent capabilities
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command as AsyncCommand;
 use tracing::debug;
 
-use crate::memory;
+use brain_core::memory;
 use crate::safety;
 use crate::trace_reader;
 use crate::workspace::{self, BacklinkRef, HeadingRef, NoteMeta, TagCount};
@@ -350,10 +350,54 @@ pub struct CreateCommitmentArgs {
     /// The note the commitment was found in.
     #[serde(default)]
     pub source: Option<String>,
+    /// The sentence the commitment was read from, word for word. When
+    /// `source` is a note in the vault, the sentence must be in it.
+    #[serde(default)]
+    pub source_quote: Option<String>,
+    /// True when the other person owes the user (status `waiting`).
+    #[serde(default)]
+    pub waiting: Option<bool>,
     /// Extra context to put in the note body.
     #[serde(default)]
     pub notes: Option<String>,
     /// 0-1. Use less than 1 when the commitment was inferred, not stated.
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct CreateOpportunityArgs {
+    /// The opportunity in one line, e.g. "Apply to the founder grant".
+    pub title: String,
+    /// Deadline, YYYY-MM-DD. Only for a real stated date.
+    #[serde(default)]
+    pub deadline: Option<String>,
+    /// Upside if it works out, 1-10.
+    #[serde(default)]
+    pub value: Option<f64>,
+    /// Work needed to act on it, 1-10.
+    #[serde(default)]
+    pub effort: Option<f64>,
+    /// The goal it serves (a goal note name).
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// One sentence: why this matters to the user.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// The smallest concrete next step.
+    #[serde(default)]
+    pub next_action: Option<String>,
+    /// The note the opportunity was found in.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The sentence it was read from, word for word. When `source` is a
+    /// note in the vault, the sentence must be in it.
+    #[serde(default)]
+    pub source_quote: Option<String>,
+    /// 0-1. Use less than 1 when the opportunity was inferred, not stated.
     #[serde(default)]
     pub confidence: Option<f64>,
     /// Workspace selector — alias or absolute path. Default = first workspace.
@@ -978,7 +1022,7 @@ impl SoloMdServer {
     /// Record a promise as a commitment note. Gated by `--allow-write`.
     #[tool(
         name = "create_commitment",
-        description = "Record something the user promised or is waiting on as a commitment note under `brain/commitments/` (front matter `type: commitment`, `status: open`). Requires --allow-write. Pass `due` as YYYY-MM-DD, and `person`, `goal` and `source` as note names so they become wikilinks. Set `confidence` (0-1) below 1 when the commitment was inferred rather than stated. Never overwrites an existing note."
+        description = "Record something the user promised or is waiting on as a commitment note under `brain/commitments/` (front matter `type: commitment`). Requires --allow-write. Pass `due` as YYYY-MM-DD, and `person`, `goal` and `source` as note names so they become wikilinks. Set `waiting` true when the other person owes the user. Pass `source_quote` with the sentence the commitment was read from, word for word: if `source` is a note in the vault and the sentence is not in it, the call is refused, which guards against recording a promise nobody made. Set `confidence` (0-1) below 1 when the commitment was inferred rather than stated. Refuses a second open commitment with the same title, and never overwrites a note. Returns the path and `source_verified`."
     )]
     pub async fn create_commitment(
         &self,
@@ -993,7 +1037,7 @@ impl SoloMdServer {
         let workspace = self
             .resolve_workspace(args.0.workspace.as_deref())
             .map_err(|e| McpError::invalid_params(e, None))?;
-        let path = memory::create_commitment(
+        let created = memory::create_commitment(
             workspace,
             &memory::NewCommitment {
                 title: &args.0.title,
@@ -1001,14 +1045,64 @@ impl SoloMdServer {
                 person: args.0.person.as_deref(),
                 goal: args.0.goal.as_deref(),
                 source: args.0.source.as_deref(),
+                source_quote: args.0.source_quote.as_deref(),
                 notes: args.0.notes.as_deref(),
+                confidence: args.0.confidence,
+                waiting: args.0.waiting.unwrap_or(false),
+            },
+        )
+        .map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({
+                "ok": true,
+                "path": created.path,
+                "source_verified": created.source_verified,
+            }))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Record an opportunity note. Gated by `--allow-write`.
+    #[tool(
+        name = "create_opportunity",
+        description = "Record something that could be valuable and may be lost if ignored (a deadline, an offered introduction, a grant, an idea that keeps coming back) as an opportunity note under `brain/opportunities/` (front matter `type: opportunity`, `status: active`). Requires --allow-write. `deadline` is YYYY-MM-DD and only for a real stated date. `value` (upside) and `effort` (work needed) are 1-10 and drive the ranking in list_opportunities. Pass `goal` and `source` as note names, `why` as one sentence on why it matters to the user, and `next_action` as the smallest concrete next step. `source_quote` is checked against the source note exactly as in create_commitment. Refuses a second live opportunity with the same title, and never overwrites a note."
+    )]
+    pub async fn create_opportunity(
+        &self,
+        args: Parameters<CreateOpportunityArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !self.inner.allow_write {
+            return Err(McpError::invalid_request(
+                "create_opportunity is disabled. Restart solomd-mcp with --allow-write to enable it.",
+                None,
+            ));
+        }
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let created = memory::create_opportunity(
+            workspace,
+            &memory::NewOpportunity {
+                title: &args.0.title,
+                deadline: args.0.deadline.as_deref(),
+                value: args.0.value,
+                effort: args.0.effort,
+                goal: args.0.goal.as_deref(),
+                why: args.0.why.as_deref(),
+                next_action: args.0.next_action.as_deref(),
+                source: args.0.source.as_deref(),
+                source_quote: args.0.source_quote.as_deref(),
                 confidence: args.0.confidence,
             },
         )
         .map_err(|e| McpError::invalid_params(e, None))?;
         Ok(CallToolResult::success(vec![
-            Content::json(serde_json::json!({ "ok": true, "path": path }))
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            Content::json(serde_json::json!({
+                "ok": true,
+                "path": created.path,
+                "source_verified": created.source_verified,
+            }))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
         ]))
     }
 
@@ -1313,10 +1407,10 @@ impl SoloMdServer {
         let script_dir = script.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
 
         let mut cmd = AsyncCommand::new("node");
-        cmd.arg(&script)
-            .arg(&input_path)
+        cmd.arg(plain_path(&script))
+            .arg(plain_path(&input_path))
             .arg("--format").arg(&fmt)
-            .arg("--output").arg(&output_path);
+            .arg("--output").arg(plain_path(&output_path));
         if args.0.number_headings.unwrap_or(false) {
             cmd.arg("--number-headings");
         }
@@ -1426,7 +1520,7 @@ impl ServerHandler for SoloMdServer {
                 "Read and (optionally) write a Prodigy Brain Markdown notes vault. \
                  Tools are read-only by default; restart with --allow-write to expose \
                  write_note + append_to_note + autogit_rollback + export_note + \
-                 create_capture + create_commitment + set_memory_status. \
+                 create_capture + create_commitment + create_opportunity + set_memory_status. \
                  Memory tools read notes typed in front matter \
                  (type: commitment | opportunity | goal | person): list_open_loops, \
                  list_opportunities, get_goal_context, build_context_pack. {workspace_blurb}"
@@ -1902,6 +1996,26 @@ fn is_note_extension(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
         .unwrap_or(false)
+}
+
+/// A path in the form other programs accept.
+///
+/// On Windows `canonicalize` returns the verbatim form (`\\?\C:\...`).
+/// Node cannot open that as a script: it fails with `EISDIR ... lstat 'C:'`,
+/// which made `export_note` unusable on Windows. Strip the prefix before
+/// handing a path to Node. Other platforms are untouched.
+fn plain_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest.to_string());
+        }
+    }
+    p.to_path_buf()
 }
 
 /// Is `export_note` usable here? Needs the script and a working `node`.

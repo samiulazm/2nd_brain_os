@@ -80,6 +80,8 @@ pub mod saf_android;
 // panel runner and the recipe runner attach to it.
 pub mod agent_run;
 pub mod agent_tools;
+// Prodigy Brain — memory tools backed by the shared `brain-core` crate.
+pub mod brain_tools;
 // v4.0 — provider pricing table for cost estimates written into
 // agent-runs/<id>/meta.json.cost_usd_estimate.
 pub mod pricing;
@@ -476,6 +478,7 @@ pub fn run() {
             agent_tools::agent_tool_append_to_note,
             agent_tools::agent_tool_read_agent_trace,
             agent_tools::agent_list_runs,
+            brain_tools::brain_tool,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,

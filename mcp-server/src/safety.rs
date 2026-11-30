@@ -25,6 +25,9 @@ pub fn resolve_in(workspace: &Path, input: &str, must_exist: bool) -> Result<Pat
         .map_err(|e| format!("workspace not accessible: {e}"))?;
 
     // Reject obvious attempts to escape early.
+    if has_parent_segment(input) {
+        return Err("path traversal (..) is not allowed".into());
+    }
     let raw = PathBuf::from(input);
     for c in raw.components() {
         if matches!(c, Component::ParentDir) {
@@ -100,7 +103,7 @@ pub fn resolve_new(workspace: &Path, input: &str) -> Result<(PathBuf, bool), Str
         .canonicalize()
         .map_err(|e| format!("workspace not accessible: {e}"))?;
     let raw = PathBuf::from(input);
-    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+    if has_parent_segment(input) || raw.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("path traversal (..) is not allowed".into());
     }
     let candidate = if raw.is_absolute() {
@@ -136,6 +139,18 @@ pub fn resolve_new(workspace: &Path, input: &str) -> Result<(PathBuf, bool), Str
     }
     let inside = resolved.starts_with(&workspace_canon);
     Ok((resolved, inside))
+}
+
+/// True when the text has a `..` segment, splitting on both kinds of
+/// separator.
+///
+/// The component check alone is not enough on Windows: a path that starts
+/// with the verbatim prefix (which is what `canonicalize` returns, and so
+/// what a caller that builds on a canonical workspace path will send) is not
+/// normalised by std. In it `/` is not a separator and `..` is an ordinary
+/// name, so `<verbatim-root>/sub/../../x.md` has no ParentDir component.
+fn has_parent_segment(input: &str) -> bool {
+    input.split(['/', '\\']).any(|segment| segment == "..")
 }
 
 #[cfg(test)]

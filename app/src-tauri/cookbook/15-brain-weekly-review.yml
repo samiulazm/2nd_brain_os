@@ -4,28 +4,29 @@ trigger: schedule
 schedule: "0 17 * * SUN"
 allow-write: true
 write-cap: 1
-tools: [list_notes, read_note, search, autogit_log, write_note]
+tools: [list_open_loops, list_opportunities, get_goal_context, list_notes, read_note, search, autogit_log, write_note]
 prompt: |
   Today is {{date:YYYY-MM-DD}}. Write the user's weekly review of their
-  second brain.
+  second brain. It should take them 10 to 20 minutes to read and act on.
 
-  Gather, for the last 7 days:
-    - Captured: notes under the inbox and daily-notes folders (names may be
-      capitalised, e.g. Daily/) created or changed this week
-      (use list_notes and autogit_log).
-    - Commitments: every note under brain/commitments/. Sort into made this
-      week (created date), closed this week (status done), still open, and
-      overdue.
-    - Opportunities: every note under brain/opportunities/. Sort into found
-      this week, acted on, and expired or about to expire.
-    - Goals: each active note under brain/goals/, with the commitments and
-      opportunities whose goal field points to it.
+  Gather:
+    - list_open_loops with include_tasks true: what is still open, and
+      what has passed its date.
+    - list_opportunities with include_expired true: what is live and what
+      was lost this week.
+    - list_notes with folder brain/commitments and folder
+      brain/opportunities; read the ones created or marked done in the
+      last 7 days (front matter `created`, `updated`, `status`).
+    - list_notes with folder brain/goals, then get_goal_context for each
+      active goal.
+    - Captured this week: notes under the inbox and daily-notes folders
+      (names may be capitalised, e.g. Daily/) changed in the last 7 days.
 
   Write brain/reviews/{{date:YYYY-WW}}.md as one new file with these
   level-2 sections:
 
     ## Captured this week
-    ## Commitments        (made, closed, still open, overdue — with counts)
+    ## Commitments        (made, closed, still open, past their date; with counts)
     ## Opportunities      (found, acted on, lost)
     ## Goals that moved
     ## Goals that got no attention
@@ -41,7 +42,9 @@ prompt: |
   Rules:
     - Cite the source note as a wikilink after every item.
     - A goal with no linked commitment or opportunity this week goes under
-      "got no attention" — say it plainly, without judgement.
-    - For "1 thing to drop", pick the open commitment that is oldest, not
-      tied to any goal, and suggest marking it dropped. The user decides.
-    - Only use what is in the notes. Do not invent anything.
+      "got no attention". Say it plainly and frame it as a question: is the
+      direction changing on purpose?
+    - For "1 thing to drop", pick the open commitment that is oldest and
+      not tied to any goal, and suggest marking it dropped. The user decides.
+    - No guilt and no exclamation marks.
+    - Only use what the tools and notes say. Do not invent anything.

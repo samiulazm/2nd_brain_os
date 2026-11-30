@@ -1,0 +1,478 @@
+//! Prodigy Brain memory tools for the in-app agent and the app's own screens.
+//!
+//! Same names and behaviour as the MCP server's memory tools: both call the
+//! `brain-core` crate, so the app and an outside AI client can never disagree
+//! about what is open, overdue or worth surfacing.
+//!
+//! How this plugs in (see also `agent_tools.rs`):
+//!   - the names in [`READ`] and [`WRITE`] are repeated in
+//!     `agent_tools::READ_TOOLS` / `WRITE_TOOLS` and in
+//!     `recipes::KNOWN_TOOLS` / `WRITE_TOOLS`; the test at the bottom fails
+//!     if the three lists drift apart;
+//!   - `agent_tools::tool_descriptor` and `agent_tools::dispatch_tool_inner`
+//!     fall through to [`descriptor`] and [`dispatch`] for any name they do
+//!     not know, so the write-cap and read/write gating there apply to these
+//!     tools too.
+//!
+//! None of the write tools can touch a path the caller chooses: captures go
+//! to `inbox/`, commitments and opportunities to `brain/`, and a status
+//! change only edits a note that is already a memory object. A recipe that
+//! is given only these tools cannot write anywhere else in the vault.
+
+use std::path::{Path, PathBuf};
+
+use brain_core::memory;
+use serde_json::{json, Value};
+
+// Only the consistency test below reads this list; the agent's own lists
+// live in agent_tools.rs and recipes.rs.
+#[cfg(test)]
+pub const READ: &[&str] = &[
+    "list_open_loops",
+    "list_opportunities",
+    "get_goal_context",
+    "build_context_pack",
+];
+
+// Only the consistency test below reads this list; the agent's own lists
+// live in agent_tools.rs and recipes.rs.
+#[cfg(test)]
+pub const WRITE: &[&str] = &[
+    "create_capture",
+    "create_commitment",
+    "create_opportunity",
+    "set_memory_status",
+];
+
+// ---------------------------------------------------------------------------
+// Tool descriptions and argument shapes shown to the model
+// ---------------------------------------------------------------------------
+
+pub fn descriptor(name: &str) -> Option<(&'static str, Value)> {
+    let (desc, schema) = match name {
+        "list_open_loops" => (
+            "List what the user has promised or left unfinished: every commitment note that is still open, plus open checkboxes when include_tasks is true. Each item has its title, path, due date, days_until_due, an overdue flag, and the person and goal it belongs to. Sorted soonest first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "due_before": { "type": "string", "description": "Only items due on or before this date (YYYY-MM-DD). Undated items are dropped." },
+                    "person": { "type": "string", "description": "Only commitments with this person (name or [[wikilink]])." },
+                    "goal": { "type": "string", "description": "Only commitments serving this goal (title or [[wikilink]])." },
+                    "include_tasks": { "type": "boolean", "description": "Also include open Markdown checkboxes. Default false." }
+                }
+            }),
+        ),
+        "list_opportunities" => (
+            "List live opportunity notes ranked best first. score = value - effort/2 + urgency, where urgency is +3/+2/+1 when the deadline is within 3/7/14 days. Returns deadline, days_left, goal, why and next_action for each.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "score_min": { "type": "number", "description": "Drop opportunities scoring below this." },
+                    "deadline_before": { "type": "string", "description": "Only opportunities whose deadline is on or before this date (YYYY-MM-DD)." },
+                    "goal": { "type": "string", "description": "Only opportunities serving this goal." },
+                    "include_expired": { "type": "boolean", "description": "Include opportunities whose deadline has passed. Default false." }
+                }
+            }),
+        ),
+        "get_goal_context" => (
+            "Return one goal with everything attached to it: why it matters, its open commitments and opportunities, and the notes that link to it. If nothing matches, the error lists the goals that exist.",
+            json!({
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "goal": { "type": "string", "description": "The goal's title, file name, or workspace-relative path." }
+                }
+            }),
+        ),
+        "build_context_pack" => (
+            "Assemble a compact, source-cited briefing about a topic from the vault: related goals, open commitments, opportunities, then excerpts from the notes that discuss it most.",
+            json!({
+                "type": "object",
+                "required": ["topic"],
+                "properties": {
+                    "topic": { "type": "string", "description": "What the pack is about, in a few words." },
+                    "purpose": { "type": "string", "description": "What the pack will be used for." },
+                    "token_budget": { "type": "integer", "description": "Approximate size limit in tokens. Default 2000, max 50000." }
+                }
+            }),
+        ),
+        "create_capture" => (
+            "Save a quick thought, link or snippet as a new note in the inbox folder for later sorting. Never overwrites.",
+            json!({
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                    "content": { "type": "string" },
+                    "title": { "type": "string", "description": "Defaults to the first line of the content." },
+                    "source": { "type": "string", "description": "Where it came from (a URL, an app, a person)." },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        "create_commitment" => (
+            "Record something the user promised, or is waiting on from someone else, as a commitment note under brain/commitments/. Pass source_quote with the sentence it was read from, word for word: if source is a note in the vault and the sentence is not in it, the call is refused. Refuses a second open commitment with the same title.",
+            json!({
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": { "type": "string", "description": "The commitment in one line." },
+                    "due": { "type": "string", "description": "YYYY-MM-DD. Only if a date is stated or clearly implied." },
+                    "person": { "type": "string", "description": "Who it was promised to, or who owes it." },
+                    "goal": { "type": "string", "description": "The goal it serves, if obvious." },
+                    "source": { "type": "string", "description": "The note the commitment was found in (path or name)." },
+                    "source_quote": { "type": "string", "description": "The exact sentence from the source note." },
+                    "waiting": { "type": "boolean", "description": "True when the other person owes the user." },
+                    "confidence": { "type": "number", "description": "0-1. 0.9+ when stated outright, lower when inferred." },
+                    "notes": { "type": "string", "description": "Extra context for the note body." }
+                }
+            }),
+        ),
+        "create_opportunity" => (
+            "Record something that could be valuable and may be lost if ignored (a deadline, an offered introduction, a grant, a recurring idea) as an opportunity note under brain/opportunities/. source_quote is checked against the source note. Refuses a second live opportunity with the same title.",
+            json!({
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": { "type": "string", "description": "The opportunity in one line." },
+                    "deadline": { "type": "string", "description": "YYYY-MM-DD. Only for a real stated date." },
+                    "value": { "type": "number", "description": "Upside if it works out, 1-10." },
+                    "effort": { "type": "number", "description": "Work needed to act on it, 1-10." },
+                    "goal": { "type": "string", "description": "The goal it serves, if obvious." },
+                    "why": { "type": "string", "description": "One sentence: why this matters to the user." },
+                    "next_action": { "type": "string", "description": "The smallest concrete next step." },
+                    "source": { "type": "string", "description": "The note it was found in (path or name)." },
+                    "source_quote": { "type": "string", "description": "The exact sentence from the source note." },
+                    "confidence": { "type": "number", "description": "0-1." }
+                }
+            }),
+        ),
+        "set_memory_status" => (
+            "Change the status of a commitment, opportunity or goal note in place. Commitments: open, waiting, snoozed, done, dropped. Opportunities: active, snoozed, acted, expired, dismissed. Goals: active, paused, done. snoozed needs snooze_until.",
+            json!({
+                "type": "object",
+                "required": ["path", "status"],
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative path to the note." },
+                    "status": { "type": "string" },
+                    "snooze_until": { "type": "string", "description": "YYYY-MM-DD. Required when status is snoozed." }
+                }
+            }),
+        ),
+        _ => return None,
+    };
+    Some((desc, schema))
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers. Models are loose about types, so a number may arrive as
+// a string and a boolean as "true"; accept both rather than fail the call.
+// ---------------------------------------------------------------------------
+
+fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn number(args: &Value, key: &str) -> Option<f64> {
+    match args.get(key)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn flag(args: &Value, key: &str) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn date_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match text(args, key) {
+        Some(d) if memory::parse_date(d).is_none() => {
+            Err(format!("{key} must be YYYY-MM-DD, got {d:?}"))
+        }
+        other => Ok(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Run a memory tool. `None` means the name is not one of ours.
+pub fn dispatch(workspace: &Path, tool: &str, args: &Value) -> Option<Result<Value, String>> {
+    Some(match tool {
+        "list_open_loops" => list_open_loops(workspace, args),
+        "list_opportunities" => list_opportunities(workspace, args),
+        "get_goal_context" => get_goal_context(workspace, args),
+        "build_context_pack" => build_context_pack(workspace, args),
+        "create_capture" => create_capture(workspace, args),
+        "create_commitment" => create_commitment(workspace, args),
+        "create_opportunity" => create_opportunity(workspace, args),
+        "set_memory_status" => set_memory_status(workspace, args),
+        _ => return None,
+    })
+}
+
+fn list_open_loops(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let today = memory::today_days();
+    let loops = memory::open_loops(
+        workspace,
+        today,
+        &memory::LoopFilter {
+            due_before: date_arg(args, "due_before")?,
+            person: text(args, "person"),
+            goal: text(args, "goal"),
+            include_tasks: flag(args, "include_tasks"),
+        },
+    );
+    let overdue = loops.iter().filter(|l| l.overdue).count();
+    Ok(json!({
+        "today": memory::format_date(today),
+        "count": loops.len(),
+        "overdue": overdue,
+        "open_loops": loops,
+    }))
+}
+
+fn list_opportunities(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let today = memory::today_days();
+    let opps = memory::opportunities(
+        workspace,
+        today,
+        &memory::OpportunityFilter {
+            score_min: number(args, "score_min"),
+            deadline_before: date_arg(args, "deadline_before")?,
+            goal: text(args, "goal"),
+            include_expired: flag(args, "include_expired"),
+        },
+    );
+    Ok(json!({
+        "today": memory::format_date(today),
+        "count": opps.len(),
+        "opportunities": opps,
+    }))
+}
+
+fn get_goal_context(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let goal = text(args, "goal").ok_or("goal: required")?;
+    memory::goal_context(workspace, memory::today_days(), goal)
+}
+
+fn build_context_pack(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let topic = text(args, "topic").ok_or("topic: required")?;
+    let budget = number(args, "token_budget").unwrap_or(2000.0).max(0.0) as usize;
+    memory::context_pack(
+        workspace,
+        memory::today_days(),
+        topic,
+        text(args, "purpose"),
+        budget,
+    )
+}
+
+fn create_capture(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let content = text(args, "content").ok_or("content: required")?;
+    let tags: Vec<String> = args
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let path = memory::create_capture(
+        workspace,
+        &memory::NewCapture {
+            content,
+            title: text(args, "title"),
+            source: text(args, "source"),
+            tags: &tags,
+        },
+    )?;
+    Ok(json!({ "ok": true, "path": path }))
+}
+
+fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let title = text(args, "title").ok_or("title: required")?;
+    let created = memory::create_commitment(
+        workspace,
+        &memory::NewCommitment {
+            title,
+            due: date_arg(args, "due")?,
+            person: text(args, "person"),
+            goal: text(args, "goal"),
+            source: text(args, "source"),
+            source_quote: text(args, "source_quote"),
+            notes: text(args, "notes"),
+            confidence: number(args, "confidence"),
+            waiting: flag(args, "waiting"),
+        },
+    )?;
+    Ok(json!({
+        "ok": true,
+        "path": created.path,
+        "source_verified": created.source_verified,
+    }))
+}
+
+fn create_opportunity(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let title = text(args, "title").ok_or("title: required")?;
+    let created = memory::create_opportunity(
+        workspace,
+        &memory::NewOpportunity {
+            title,
+            deadline: date_arg(args, "deadline")?,
+            value: number(args, "value"),
+            effort: number(args, "effort"),
+            goal: text(args, "goal"),
+            why: text(args, "why"),
+            next_action: text(args, "next_action"),
+            source: text(args, "source"),
+            source_quote: text(args, "source_quote"),
+            confidence: number(args, "confidence"),
+        },
+    )?;
+    Ok(json!({
+        "ok": true,
+        "path": created.path,
+        "source_verified": created.source_verified,
+    }))
+}
+
+fn set_memory_status(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let path = text(args, "path").ok_or("path: required")?;
+    let status = text(args, "status").ok_or("status: required")?;
+    let abs = memory::resolve_existing(workspace, path)?;
+    memory::set_status(workspace, &abs, status, text(args, "snooze_until"))
+}
+
+// ---------------------------------------------------------------------------
+// Tauri command for the app's own screens
+// ---------------------------------------------------------------------------
+
+/// Run a memory tool from the app's own interface (a home screen listing
+/// open loops, a Done button on a commitment). The agent does not use this:
+/// it goes through `agent_tools::dispatch_tool`, where the write switch and
+/// the per-run write cap apply. This command acts on an explicit click.
+#[tauri::command]
+pub async fn brain_tool(
+    workspace: String,
+    tool: String,
+    args: Option<Value>,
+) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    let args = args.unwrap_or_else(|| json!({}));
+    tauri::async_runtime::spawn_blocking(move || {
+        dispatch(&ws, &tool, &args).unwrap_or_else(|| Err(format!("unknown memory tool: {tool}")))
+    })
+    .await
+    .map_err(|e| format!("brain_tool join: {e}"))?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_lists_agree_everywhere() {
+        for name in READ {
+            assert!(super::super::agent_tools::READ_TOOLS.contains(name), "agent READ_TOOLS lacks {name}");
+            assert!(super::super::recipes::KNOWN_TOOLS.contains(name), "recipes KNOWN_TOOLS lacks {name}");
+            assert!(!super::super::recipes::WRITE_TOOLS.contains(name), "{name} must not need allow-write");
+        }
+        for name in WRITE {
+            assert!(super::super::agent_tools::WRITE_TOOLS.contains(name), "agent WRITE_TOOLS lacks {name}");
+            assert!(super::super::recipes::KNOWN_TOOLS.contains(name), "recipes KNOWN_TOOLS lacks {name}");
+            assert!(super::super::recipes::WRITE_TOOLS.contains(name), "{name} must need allow-write");
+        }
+        for name in READ.iter().chain(WRITE.iter()) {
+            assert!(descriptor(name).is_some(), "no descriptor for {name}");
+            assert!(
+                super::super::agent_tools::tool_descriptor(name).is_some(),
+                "agent_tools does not fall through to the descriptor for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_names_are_left_to_the_caller() {
+        let dir = std::env::temp_dir();
+        assert!(dispatch(&dir, "read_note", &json!({})).is_none());
+        assert!(descriptor("read_note").is_none());
+    }
+
+    #[test]
+    fn loose_argument_types_are_accepted() {
+        let args = json!({ "value": "8", "effort": 4, "waiting": "true", "title": "  x  ", "empty": "  " });
+        assert_eq!(number(&args, "value"), Some(8.0));
+        assert_eq!(number(&args, "effort"), Some(4.0));
+        assert!(flag(&args, "waiting"));
+        assert!(!flag(&args, "missing"));
+        assert_eq!(text(&args, "title"), Some("x"));
+        assert_eq!(text(&args, "empty"), None);
+        assert!(date_arg(&json!({ "due": "tomorrow" }), "due").is_err());
+        assert_eq!(date_arg(&json!({ "due": "2026-12-05" }), "due"), Ok(Some("2026-12-05")));
+    }
+
+    #[test]
+    fn a_commitment_round_trips_through_dispatch() {
+        let vault = std::env::temp_dir().join(format!("prodigy-brain-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Daily")).unwrap();
+        std::fs::write(
+            vault.join("Daily/2026-12-01.md"),
+            "I'll send Anna the deck by Friday.\n",
+        )
+        .unwrap();
+
+        let made = dispatch(
+            &vault,
+            "create_commitment",
+            &json!({
+                "title": "Send Anna the deck",
+                "due": "2026-12-04",
+                "person": "Anna",
+                "source": "Daily/2026-12-01.md",
+                "source_quote": "I'll send Anna the deck by Friday.",
+                "confidence": "0.9"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(made["source_verified"], true);
+        let path = made["path"].as_str().unwrap().to_string();
+
+        let loops = dispatch(&vault, "list_open_loops", &json!({})).unwrap().unwrap();
+        assert_eq!(loops["count"], 1);
+        assert_eq!(loops["open_loops"][0]["person"], "Anna");
+
+        let invented = dispatch(
+            &vault,
+            "create_commitment",
+            &json!({ "title": "Wire money", "source": "Daily/2026-12-01.md", "source_quote": "I will wire ten thousand dollars" }),
+        )
+        .unwrap();
+        assert!(invented.is_err());
+
+        dispatch(&vault, "set_memory_status", &json!({ "path": path, "status": "done" }))
+            .unwrap()
+            .unwrap();
+        let loops = dispatch(&vault, "list_open_loops", &json!({})).unwrap().unwrap();
+        assert_eq!(loops["count"], 0);
+        assert!(dispatch(&vault, "set_memory_status", &json!({ "path": "../x.md", "status": "done" }))
+            .unwrap()
+            .is_err());
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+}

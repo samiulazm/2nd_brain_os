@@ -447,6 +447,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "once_cell",
+ "regex-lite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "walkdir",
+]
+
+[[package]]
 name = "brotli"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4793,6 +4806,7 @@ dependencies = [
  "argon2",
  "async-stream",
  "base64 0.22.1",
+ "brain-core",
  "calamine",
  "chacha20poly1305",
  "chardetng",

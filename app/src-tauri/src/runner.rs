@@ -101,6 +101,9 @@ mod watcher;
 mod agent_run;
 #[path = "agent_tools.rs"]
 mod agent_tools;
+// Prodigy Brain — memory tools backed by the shared `brain-core` crate.
+#[path = "brain_tools.rs"]
+mod brain_tools;
 // v4.0 — provider pricing table for cost estimates.
 #[path = "pricing.rs"]
 mod pricing;
@@ -893,6 +896,7 @@ pub fn run_with(initial_file: Option<String>) {
             agent_tools::agent_tool_append_to_note,
             agent_tools::agent_tool_read_agent_trace,
             agent_tools::agent_list_runs,
+            brain_tools::brain_tool,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,
