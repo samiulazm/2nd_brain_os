@@ -1133,6 +1133,12 @@ fn resolve_ai(recipe: &Recipe, default: Option<&DefaultAi>) -> ResolvedAi {
     ResolvedAi { provider, model, base_url }
 }
 
+/// The provider and model a recipe will run on, for cost estimates.
+pub(crate) fn model_for(recipe: &Recipe) -> (String, String) {
+    let ai = resolve_ai(recipe, default_ai().as_ref());
+    (resolve_provider(&ai.provider).to_string(), ai.model)
+}
+
 /// True when this recipe's provider needs an API key and none is stored.
 ///
 /// The on-change loop asks this after a failed run, so that a missing key

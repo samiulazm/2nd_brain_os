@@ -166,6 +166,10 @@ pub struct NoteState {
     /// the model, say) does not eat the vault's budget.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub fails: u32,
+    /// Queued by a vault scan: its place in the queue, starting at 1. Zero
+    /// means the note is not part of a scan.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub scan: u32,
 }
 
 /// What to do with a due note once its content has been read.
@@ -299,7 +303,7 @@ impl Ledger {
             };
             let storm_recent = recipe.notes.values().any(|n| n.held && in_window(n));
             let limit = if storm_recent { STORM_TAIL_MAX } else { BULK_MAX };
-            let waiting = |n: &NoteState| !n.held && in_window(n);
+            let waiting = |n: &NoteState| !n.held && n.scan == 0 && in_window(n);
             if recipe.notes.values().filter(|n| waiting(n)).count() <= limit {
                 continue;
             }
@@ -335,12 +339,11 @@ impl Ledger {
     /// that keeps failing cannot starve the others), then the oldest change,
     /// then slug and path so the choice is deterministic.
     pub fn next_due(&self, now: i64, live_slugs: &[String]) -> Option<(String, String)> {
-        if self.runs_since(now, 3_600) >= MAX_RUNS_PER_HOUR
-            || self.runs_since(now, RUN_LOG_KEEP_SECS) >= MAX_RUNS_PER_DAY
-        {
-            return None;
-        }
-        let mut best: Option<(i64, i64, &str, &str)> = None;
+        // The ceilings bound what happens unasked. A scan was asked for,
+        // with its cost shown, so they do not apply to scanned notes.
+        let at_ceiling = self.runs_since(now, 3_600) >= MAX_RUNS_PER_HOUR
+            || self.runs_since(now, RUN_LOG_KEEP_SECS) >= MAX_RUNS_PER_DAY;
+        let mut best: Option<(bool, i64, i64, &str, &str)> = None;
         for (slug, recipe) in &self.recipes {
             if recipe.blocked_until > now || !live_slugs.iter().any(|s| s == slug) {
                 continue;
@@ -349,19 +352,37 @@ impl Ledger {
                 let Some(changed) = note.changed_at else {
                     continue;
                 };
-                if note.held
+                if note.held {
+                    continue;
+                }
+                let scanned = note.scan > 0;
+                if scanned {
+                    // No settle time: the note is not being typed in. Only
+                    // a failed run makes it wait.
+                    if note.fails > 0 && now < note.ran_at + note_gap(note.fails) {
+                        continue;
+                    }
+                } else if at_ceiling
                     || now < changed + SETTLE_SECS
                     || (note.ran_at != 0 && now < note.ran_at + note_gap(note.fails))
                 {
                     continue;
                 }
-                let key = (note.ran_at, changed, slug.as_str(), rel.as_str());
+                // What the user did just now goes before the scan queue;
+                // inside the queue, the order the scan chose.
+                let key = (
+                    scanned,
+                    if scanned { i64::from(note.scan) } else { note.ran_at },
+                    changed,
+                    slug.as_str(),
+                    rel.as_str(),
+                );
                 if best.is_none_or(|b| key < b) {
                     best = Some(key);
                 }
             }
         }
-        best.map(|(_, _, slug, rel)| (slug.to_string(), rel.to_string()))
+        best.map(|(_, _, _, slug, rel)| (slug.to_string(), rel.to_string()))
     }
 
     /// The gate. True when this content has not been processed by this
@@ -395,6 +416,7 @@ impl Ledger {
         note.changed_at = None;
         note.held = false;
         note.fails = 0;
+        note.scan = 0;
     }
 
     /// The file could not be read just now. Look again after the settle time.
@@ -412,8 +434,11 @@ impl Ledger {
     /// A run for this note is about to start. Counts against the ceilings
     /// whether or not it succeeds.
     pub fn run_started(&mut self, slug: &str, rel: &str, now: i64) {
-        self.note_mut(slug, rel).ran_at = now;
-        self.runs.push(now);
+        let note = self.note_mut(slug, rel);
+        note.ran_at = now;
+        if note.scan == 0 {
+            self.runs.push(now);
+        }
         self.runs.retain(|t| now - *t < RUN_LOG_KEEP_SECS);
     }
 
@@ -428,6 +453,7 @@ impl Ledger {
         note.changed_at = None;
         note.held = false;
         note.fails = 0;
+        note.scan = 0;
         if let Some(recipe) = self.recipes.get_mut(slug) {
             recipe.fails = 0;
             recipe.blocked_until = 0;
@@ -517,6 +543,152 @@ impl Ledger {
             recipe.notes.retain(|rel, _| exists(rel));
         }
         self.recipes.retain(|_, r| !r.notes.is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The vault scan
+// ---------------------------------------------------------------------------
+//
+// The trigger only looks at a note when the note changes. A folder that was
+// full of notes before the app arrived would never be read. A scan is the
+// user asking for those notes to be looked at: the newest ones first, as
+// many as they chose, after seeing what it will roughly cost.
+//
+// It is not a second mechanism. A scan marks notes in this same ledger and
+// the same loop works through them, so everything else still holds: one run
+// at a time, only content that was not processed before, only status `ok`
+// counts, failures back off. What a scan changes is only what applies to
+// things nobody asked for: there is no settle time, the burst rule does not
+// hold them (the user chose the number), and they do not count against the
+// hourly and daily ceilings (the user was shown the cost).
+
+/// Input tokens a run costs before the note itself: the prompt, the tool
+/// descriptions, and those again on each later turn. From the first real
+/// runs (about 3,600 for a two-line note).
+pub const SCAN_RUN_OVERHEAD_TOKENS: u64 = 3_500;
+/// The note is read once and is then part of every later request of the
+/// run, typically two more.
+pub const SCAN_NOTE_PASSES: u64 = 3;
+/// Output tokens a run writes, on average.
+pub const SCAN_RUN_OUTPUT_TOKENS: u64 = 250;
+/// A scan never queues more than this, whatever was asked for.
+pub const SCAN_MAX_NOTES: usize = 500;
+
+/// A note that could be scanned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// Vault-relative path, forward slashes.
+    pub rel: String,
+    /// Last change, Unix seconds.
+    pub mtime: i64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScanPlan {
+    /// Notes not looked at yet (before the limit is applied).
+    pub not_yet: usize,
+    /// Notes this scan would send, newest first.
+    pub chosen: Vec<String>,
+    /// Notes a recipe has already processed.
+    pub already_done: usize,
+    /// Notes over the size limit, which are never sent.
+    pub too_large: usize,
+    pub est_tokens_in: u64,
+    pub est_tokens_out: u64,
+}
+
+/// Tokens a run on a note of this size is expected to take in.
+pub fn estimate_tokens_in(bytes: u64) -> u64 {
+    // About four bytes to a token for ordinary prose.
+    SCAN_RUN_OVERHEAD_TOKENS + SCAN_NOTE_PASSES * bytes.div_ceil(4)
+}
+
+impl Ledger {
+    /// Work out what a scan for this recipe would cover. Reads nothing: it
+    /// only needs each note's path, size and age.
+    pub fn plan_scan(&self, slug: &str, mut candidates: Vec<Candidate>, limit: usize) -> ScanPlan {
+        let known = self.recipes.get(slug);
+        let mut plan = ScanPlan::default();
+        candidates.retain(|c| is_candidate(&c.rel) && c.bytes > 0);
+        candidates.retain(|c| {
+            if known.and_then(|r| r.notes.get(&c.rel)).is_some_and(|n| n.hash.is_some()) {
+                plan.already_done += 1;
+                return false;
+            }
+            if c.bytes > MAX_NOTE_BYTES as u64 {
+                plan.too_large += 1;
+                return false;
+            }
+            true
+        });
+        // Newest first: what the user wrote last week matters more than
+        // what they wrote three years ago.
+        candidates.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.rel.cmp(&b.rel)));
+        plan.not_yet = candidates.len();
+        for c in candidates.into_iter().take(limit.min(SCAN_MAX_NOTES)) {
+            plan.est_tokens_in += estimate_tokens_in(c.bytes);
+            plan.est_tokens_out += SCAN_RUN_OUTPUT_TOKENS;
+            plan.chosen.push(c.rel);
+        }
+        plan
+    }
+
+    /// Queue these notes, in this order, for a scan. Returns how many were
+    /// queued; a note that was already processed is left alone. A note held
+    /// by the burst rule is released by this: a scan is how held notes get
+    /// their turn.
+    pub fn enqueue_scan(&mut self, slug: &str, rels: &[String], now: i64) -> usize {
+        let mut queued = 0;
+        for rel in rels.iter().take(SCAN_MAX_NOTES) {
+            if !is_candidate(rel) {
+                continue;
+            }
+            let note = self.note_mut(slug, rel);
+            if note.hash.is_some() && note.changed_at.is_none() {
+                continue;
+            }
+            queued += 1;
+            note.scan = queued as u32;
+            note.held = false;
+            if note.changed_at.is_none() {
+                note.changed_at = Some(now);
+            }
+        }
+        queued
+    }
+
+    /// Notes still waiting for the scan, across all recipes.
+    pub fn scan_remaining(&self) -> usize {
+        self.recipes
+            .values()
+            .flat_map(|r| r.notes.values())
+            .filter(|n| n.scan > 0)
+            .count()
+    }
+
+    /// Is this note queued by a scan?
+    pub fn is_scan(&self, slug: &str, rel: &str) -> bool {
+        self.recipes
+            .get(slug)
+            .and_then(|r| r.notes.get(rel))
+            .is_some_and(|n| n.scan > 0)
+    }
+
+    /// Stop the scan. What was not reached is held, like notes caught by
+    /// the burst rule: it is not run by itself later, and a new scan picks
+    /// it up. Returns how many notes were dropped from the queue.
+    pub fn cancel_scan(&mut self) -> usize {
+        let mut dropped = 0;
+        for note in self.recipes.values_mut().flat_map(|r| r.notes.values_mut()) {
+            if note.scan > 0 {
+                note.scan = 0;
+                note.held = true;
+                dropped += 1;
+            }
+        }
+        dropped
     }
 }
 
@@ -879,6 +1051,137 @@ mod tests {
         let before = l.snapshot();
         l.clamp_to(T + 500);
         assert_eq!(l.snapshot(), before);
+    }
+
+    fn cand(rel: &str, mtime: i64, bytes: u64) -> Candidate {
+        Candidate { rel: rel.to_string(), mtime, bytes }
+    }
+
+    #[test]
+    fn a_scan_is_planned_newest_first_without_reading_a_file() {
+        let mut l = Ledger::default();
+        // One note the recipe has already processed.
+        l.note_changed(R, "Daily/done.md", T);
+        l.run_started(R, "Daily/done.md", T + 40);
+        l.run_ok(R, "Daily/done.md", "h");
+        // One that changed and is still waiting: not processed yet.
+        l.note_changed(R, "Daily/pending.md", T);
+
+        let candidates = vec![
+            cand("Journal/2023.md", 100, 4_000),
+            cand("Daily/done.md", 900, 400),
+            cand("Daily/pending.md", 800, 400),
+            cand("Projects/plan.md", 700, 800),
+            cand("notes/huge.md", 950, MAX_NOTE_BYTES as u64 + 1),
+            cand("notes/empty.md", 990, 0),
+            cand("brain/commitments/x.md", 999, 300),
+            cand(".obsidian/y.md", 999, 300),
+            cand("notes/picture.png", 999, 300),
+        ];
+        let plan = l.plan_scan(R, candidates.clone(), 2);
+        assert_eq!(plan.chosen, vec!["Daily/pending.md", "Projects/plan.md"], "newest first, limit 2");
+        assert_eq!(plan.not_yet, 3, "pending, plan and the 2023 journal");
+        assert_eq!(plan.already_done, 1);
+        assert_eq!(plan.too_large, 1);
+        assert_eq!(
+            plan.est_tokens_in,
+            (SCAN_RUN_OVERHEAD_TOKENS + SCAN_NOTE_PASSES * 100) + (SCAN_RUN_OVERHEAD_TOKENS + SCAN_NOTE_PASSES * 200)
+        );
+        assert_eq!(plan.est_tokens_out, 2 * SCAN_RUN_OUTPUT_TOKENS);
+
+        // Asking for everything is capped, and an empty vault plans nothing.
+        let all = l.plan_scan(R, candidates, 10_000);
+        assert_eq!(all.chosen.len(), 3);
+        assert_eq!(all.chosen[2], "Journal/2023.md");
+        let many: Vec<Candidate> = (0..SCAN_MAX_NOTES + 50).map(|i| cand(&format!("n/{i:04}.md"), i as i64, 10)).collect();
+        assert_eq!(Ledger::default().plan_scan(R, many, usize::MAX).chosen.len(), SCAN_MAX_NOTES);
+        assert_eq!(Ledger::default().plan_scan(R, vec![], 30), ScanPlan::default());
+        assert_eq!(estimate_tokens_in(0), SCAN_RUN_OVERHEAD_TOKENS);
+        assert_eq!(estimate_tokens_in(5), SCAN_RUN_OVERHEAD_TOKENS + SCAN_NOTE_PASSES * 2);
+    }
+
+    #[test]
+    fn scanned_notes_run_at_once_in_order_and_outside_the_ceilings() {
+        let mut l = Ledger::default();
+        // The hourly ceiling is already used up by ordinary runs.
+        for i in 0..MAX_RUNS_PER_HOUR as i64 {
+            l.run_started(R, &format!("inbox/r{i}.md"), T + i);
+        }
+        l.note_changed(R, "inbox/ordinary.md", T);
+        assert_eq!(due(&l, T + 100), None, "an ordinary note waits for the ceiling");
+
+        let order: Vec<String> = ["Daily/newest.md", "Daily/middle.md", "Journal/oldest.md"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(l.enqueue_scan(R, &order, T + 100), 3);
+        assert_eq!(l.scan_remaining(), 3);
+        assert!(l.is_scan(R, "Daily/middle.md") && !l.is_scan(R, "inbox/ordinary.md"));
+
+        // No settle time, no burst hold, no ceiling: the first is due now.
+        assert_eq!(l.hold_storms(T + 100), 0);
+        let runs_before = l.runs.len();
+        let mut seen = Vec::new();
+        let mut now = T + 100;
+        while let Some((slug, rel)) = l.next_due(now, &live()) {
+            seen.push(rel.clone());
+            l.run_started(&slug, &rel, now);
+            l.run_ok(&slug, &rel, "h");
+            now += 10;
+        }
+        assert_eq!(seen, order, "in the order asked for");
+        assert_eq!(l.runs.len(), runs_before, "scan runs do not use the hourly budget");
+        assert_eq!(l.scan_remaining(), 0);
+        // A scanned note is processed for the trigger too.
+        assert!(!l.needs_run(R, "Daily/newest.md", "h"));
+        // The ordinary note is still waiting for the ceiling.
+        assert!(l.recipes[R].notes["inbox/ordinary.md"].changed_at.is_some());
+    }
+
+    #[test]
+    fn an_ordinary_change_goes_before_the_scan_queue() {
+        let mut l = Ledger::default();
+        let order: Vec<String> = (0..5).map(|i| format!("old/n{i}.md")).collect();
+        l.enqueue_scan(R, &order, T);
+        // The user captures something while the scan is running.
+        l.note_changed(R, "inbox/just-now.md", T + 5);
+        assert_eq!(due(&l, T + 5).as_deref(), Some("old/n0.md"), "still settling");
+        assert_eq!(due(&l, T + 5 + SETTLE_SECS).as_deref(), Some("inbox/just-now.md"));
+    }
+
+    #[test]
+    fn a_scan_skips_what_is_done_releases_what_was_held_and_can_be_stopped() {
+        let mut l = Ledger::default();
+        // Processed earlier.
+        l.note_changed(R, "Daily/done.md", T);
+        l.run_started(R, "Daily/done.md", T + 40);
+        l.run_ok(R, "Daily/done.md", "h");
+        // Held by the burst rule.
+        for i in 0..BULK_MAX + 1 {
+            l.note_changed(R, &format!("sync/n{i:02}.md"), T);
+        }
+        assert_eq!(l.hold_storms(T + 5), BULK_MAX + 1);
+        assert_eq!(due(&l, T + 10_000), None);
+
+        let asked: Vec<String> = vec!["Daily/done.md".into(), "sync/n00.md".into(), "sync/n01.md".into(), "brain/x.md".into()];
+        assert_eq!(l.enqueue_scan(R, &asked, T + 20_000), 2, "the processed one and brain/ are left out");
+        assert_eq!(due(&l, T + 20_000).as_deref(), Some("sync/n00.md"), "a held note gets its turn");
+
+        // A run that fails keeps the note in the queue, with the usual wait.
+        l.run_started(R, "sync/n00.md", T + 20_000);
+        l.run_failed(R, "sync/n00.md", T + 20_005, false);
+        assert_eq!(l.scan_remaining(), 2);
+        assert_eq!(due(&l, T + 20_010), None, "the recipe is backing off");
+        assert_eq!(due(&l, T + 20_005 + BACKOFF_BASE_SECS).as_deref(), Some("sync/n01.md"), "the failed note waits longer");
+
+        // Stop: nothing of the queue runs later by itself.
+        assert_eq!(l.cancel_scan(), 2);
+        assert_eq!(l.scan_remaining(), 0);
+        assert_eq!(due(&l, T + 90_000), None);
+        // ...and a new scan picks them up again.
+        assert_eq!(l.enqueue_scan(R, &asked, T + 90_000), 2);
+
+        // The queue survives a restart, in order.
+        let back: Ledger = serde_json::from_str(&l.snapshot()).unwrap();
+        assert_eq!(back.scan_remaining(), 2);
+        assert_eq!(back.recipes[R].notes["sync/n01.md"].scan, 2);
     }
 
     #[test]

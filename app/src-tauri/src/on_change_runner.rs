@@ -21,10 +21,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::agent_zone::{content_hash, vault_relative};
-use super::on_change::{self, Ledger, Verdict};
+use super::on_change::{self, Candidate, Ledger, Verdict};
 use super::recipe_runner::{self, RecipesState};
 use super::recipes::{self, Recipe, TriggerCtx, TriggerKind};
 
@@ -85,7 +85,14 @@ pub fn spawn_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut loaded: Option<Loaded> = None;
         loop {
-            tokio::time::sleep(Duration::from_secs(TICK_SECS)).await;
+            // A scan the user is watching should not idle five seconds
+            // between two notes.
+            let pause = if scan_in_a_hurry() {
+                Duration::from_millis(400)
+            } else {
+                Duration::from_secs(TICK_SECS)
+            };
+            tokio::time::sleep(pause).await;
             tick(&app, &dir, &mut loaded).await;
         }
     });
@@ -155,6 +162,7 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
     };
     let now = chrono::Utc::now().timestamp();
     current.ledger.clamp_to(now);
+    handle_scan_requests(app, current, &on_change_recipes, now).await;
 
     // Intake. A path outside this vault (reported just before a vault
     // switch) is dropped. The time recorded is now, not when the event
@@ -209,9 +217,10 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
         let abs = vault.join(&rel);
         // Checked again here, not only at intake: the recipe may have been
         // edited since, and the note may have been deleted or moved.
+        let scanned = current.ledger.is_scan(&slug, &rel);
         let still_wanted = recipe
             .as_ref()
-            .is_some_and(|r| on_change::is_candidate(&rel) && matches(r, &rel))
+            .is_some_and(|r| on_change::is_candidate(&rel) && (scanned || matches(r, &rel)))
             && abs.is_file();
         match recipe {
             Some(recipe) if still_wanted => match std::fs::read(&abs) {
@@ -236,6 +245,9 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
                         // Saved before the run, so a crash mid-run still
                         // counts against the ceilings.
                         save(current);
+                        if scanned {
+                            set_scan_status(app, |s| s.current = Some(rel.clone()));
+                        }
                         let ctx = TriggerCtx {
                             workspace: vault.clone(),
                             trigger_path: Some(rel.clone()),
@@ -251,6 +263,20 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
                         current
                             .ledger
                             .run_ended(&slug, &rel, &hash, status, no_key, ended);
+                        if scanned {
+                            let filed = outcome
+                                .as_ref()
+                                .ok()
+                                .map(|run| filed_by(&vault, &run.run_id))
+                                .unwrap_or(0);
+                            let failed = status != Some("ok");
+                            set_scan_status(app, |s| {
+                                s.filed += filed;
+                                s.failed += usize::from(failed);
+                                s.current = None;
+                            });
+                            refresh_scan_status(app, current, &on_change_recipes, ended, false);
+                        }
                         // Applied to the ledger that was loaded when the run
                         // started and saved before the next pass looks at
                         // the vault again, so a vault switch during the run
@@ -264,6 +290,7 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
         }
     }
 
+    refresh_scan_status(app, current, &on_change_recipes, now, busy);
     save_if_changed(current);
 }
 
@@ -281,4 +308,309 @@ fn save_if_changed(current: &mut Loaded) {
     if current.ledger.snapshot() != current.saved {
         save(current);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The vault scan (see on_change.rs for what a scan is and is not)
+// ---------------------------------------------------------------------------
+//
+// The scan's commands do not touch the ledger. They leave a request, and the
+// loop above, which is the ledger's only writer, acts on it on its next pass
+// and reports progress in `SCAN_STATUS`.
+
+enum ScanRequest {
+    Start { vault: PathBuf, limit: usize },
+    Stop,
+}
+
+static SCAN_REQUESTS: Lazy<Mutex<Vec<ScanRequest>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Where a scan stands, for the Home screen.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct ScanStatus {
+    /// `idle`, `starting`, `running`, `done` or `stopped`.
+    pub state: String,
+    /// Notes this scan set out to look at.
+    pub total: usize,
+    /// Notes dealt with so far.
+    pub done: usize,
+    /// Runs that did not end well; those notes stay queued and are retried.
+    pub failed: usize,
+    /// Commitments and opportunities filed by this scan's runs.
+    pub filed: usize,
+    /// The note being read now.
+    pub current: Option<String>,
+    /// Why nothing is happening, when the scan has to wait.
+    pub waiting: Option<String>,
+}
+
+static SCAN_STATUS: Lazy<Mutex<ScanStatus>> = Lazy::new(|| {
+    Mutex::new(ScanStatus {
+        state: "idle".to_string(),
+        ..Default::default()
+    })
+});
+
+fn scan_status_now() -> ScanStatus {
+    SCAN_STATUS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn set_scan_status(app: &AppHandle, update: impl FnOnce(&mut ScanStatus)) {
+    let snapshot = {
+        let mut status = SCAN_STATUS.lock().unwrap_or_else(|p| p.into_inner());
+        let before = status.clone();
+        update(&mut status);
+        if *status == before {
+            return;
+        }
+        status.clone()
+    };
+    let _ = app.emit("solomd://scan-progress", &snapshot);
+}
+
+/// True while the loop should come back quickly instead of after a full tick.
+fn scan_in_a_hurry() -> bool {
+    let status = scan_status_now();
+    matches!(status.state.as_str(), "starting" | "running") && status.waiting.is_none()
+}
+
+/// Every note a scan could look at: Markdown outside `brain/` and
+/// dot-folders, with its size and age. Reads no file contents.
+fn scan_candidates(vault: &Path) -> Vec<Candidate> {
+    walkdir::WalkDir::new(vault)
+        .max_depth(16)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !(name.starts_with('.')
+                || name == "node_modules"
+                || (e.depth() == 1 && name.eq_ignore_ascii_case("brain")))
+        })
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let rel = vault_relative(vault, &e.path().to_string_lossy()).ok()?;
+            if !on_change::is_candidate(&rel) {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some(Candidate {
+                rel,
+                mtime,
+                bytes: meta.len(),
+            })
+        })
+        .take(50_000)
+        .collect()
+}
+
+/// The on-change recipes of a vault, one per slug.
+fn on_change_recipes_of(vault: &Path) -> Vec<Recipe> {
+    let (all, _errors) = recipes::load_recipes(vault);
+    let mut out: Vec<Recipe> = Vec::new();
+    for recipe in all {
+        if recipe.trigger == TriggerKind::OnChange && !out.iter().any(|r| r.slug == recipe.slug) {
+            out.push(recipe);
+        }
+    }
+    out
+}
+
+/// What a scan would cover and roughly cost, shown before anything is sent.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ScanPlanView {
+    /// False when the vault has no recipe that reads changed notes: there is
+    /// nothing to scan with until the commitment catcher is installed.
+    pub has_recipe: bool,
+    pub not_yet: usize,
+    /// Runs this scan would start.
+    pub runs: usize,
+    pub already_done: usize,
+    pub too_large: usize,
+    pub est_tokens_in: u64,
+    pub est_tokens_out: u64,
+    /// 0 when the price of the model is not known.
+    pub est_cost_usd: f64,
+    pub provider: String,
+    pub model: String,
+    pub key_missing: bool,
+}
+
+#[tauri::command]
+pub async fn scan_plan(app: AppHandle, workspace: String, limit: usize) -> Result<ScanPlanView, String> {
+    let dir = super::portable::app_data_dir(app.path())
+        .map_err(|e| e.to_string())?
+        .join("recipe-ledger");
+    tauri::async_runtime::spawn_blocking(move || {
+        let vault = PathBuf::from(&workspace);
+        let found = on_change_recipes_of(&vault);
+        let mut view = ScanPlanView {
+            has_recipe: !found.is_empty(),
+            ..Default::default()
+        };
+        if found.is_empty() {
+            return view;
+        }
+        let ledger = on_change::load(&on_change::ledger_path(&dir, &recipes::workspace_key(&vault)))
+            .unwrap_or_default();
+        let candidates = scan_candidates(&vault);
+        for recipe in &found {
+            let plan = ledger.plan_scan(&recipe.slug, candidates.clone(), limit);
+            let (provider, model) = recipe_runner::model_for(recipe);
+            view.est_cost_usd += super::pricing::estimate_cost_usd(
+                &provider,
+                &model,
+                plan.est_tokens_in,
+                plan.est_tokens_out,
+            );
+            view.not_yet = view.not_yet.max(plan.not_yet);
+            view.already_done = view.already_done.max(plan.already_done);
+            view.too_large = view.too_large.max(plan.too_large);
+            view.runs += plan.chosen.len();
+            view.est_tokens_in += plan.est_tokens_in;
+            view.est_tokens_out += plan.est_tokens_out;
+            view.key_missing |= recipe_runner::key_missing(recipe);
+            view.provider = provider;
+            view.model = model;
+        }
+        view
+    })
+    .await
+    .map_err(|e| format!("scan_plan join: {e}"))
+}
+
+/// Ask for a scan of the newest `limit` notes not looked at yet. The loop
+/// picks it up within a few seconds.
+#[tauri::command]
+pub fn scan_start(app: AppHandle, workspace: String, limit: usize) -> ScanStatus {
+    if let Ok(mut requests) = SCAN_REQUESTS.lock() {
+        requests.push(ScanRequest::Start {
+            vault: PathBuf::from(workspace),
+            limit,
+        });
+    }
+    set_scan_status(&app, |s| {
+        *s = ScanStatus {
+            state: "starting".to_string(),
+            ..Default::default()
+        };
+    });
+    scan_status_now()
+}
+
+#[tauri::command]
+pub fn scan_stop() -> ScanStatus {
+    if let Ok(mut requests) = SCAN_REQUESTS.lock() {
+        requests.push(ScanRequest::Stop);
+    }
+    scan_status_now()
+}
+
+#[tauri::command]
+pub fn scan_status() -> ScanStatus {
+    scan_status_now()
+}
+
+/// Act on what the user asked for since the last pass.
+async fn handle_scan_requests(app: &AppHandle, current: &mut Loaded, recipes: &[Recipe], now: i64) {
+    let requests: Vec<ScanRequest> = SCAN_REQUESTS
+        .lock()
+        .map(|mut r| r.drain(..).collect())
+        .unwrap_or_default();
+    for request in requests {
+        match request {
+            ScanRequest::Start { vault, limit } if vault == current.vault => {
+                let root = current.vault.clone();
+                let found = tauri::async_runtime::spawn_blocking(move || scan_candidates(&root))
+                    .await
+                    .unwrap_or_default();
+                let mut queued = 0;
+                for recipe in recipes {
+                    let plan = current.ledger.plan_scan(&recipe.slug, found.clone(), limit);
+                    queued += current.ledger.enqueue_scan(&recipe.slug, &plan.chosen, now);
+                }
+                set_scan_status(app, |s| {
+                    *s = ScanStatus {
+                        state: if queued > 0 { "running" } else { "done" }.to_string(),
+                        total: queued,
+                        ..Default::default()
+                    };
+                });
+            }
+            // Asked for another vault than the one that is open now.
+            ScanRequest::Start { .. } => set_scan_status(app, |s| s.state = "idle".to_string()),
+            ScanRequest::Stop => {
+                current.ledger.cancel_scan();
+                set_scan_status(app, |s| {
+                    s.state = "stopped".to_string();
+                    s.current = None;
+                    s.waiting = None;
+                });
+            }
+        }
+    }
+    // A scan that was under way when the app was closed carries on.
+    let remaining = current.ledger.scan_remaining();
+    if remaining > 0 && scan_status_now().state == "idle" {
+        set_scan_status(app, |s| {
+            *s = ScanStatus {
+                state: "running".to_string(),
+                total: remaining,
+                ..Default::default()
+            };
+        });
+    }
+}
+
+/// Bring the status in line with the ledger after a pass.
+fn refresh_scan_status(app: &AppHandle, current: &Loaded, recipes: &[Recipe], now: i64, busy: bool) {
+    if scan_status_now().state != "running" {
+        return;
+    }
+    let remaining = current.ledger.scan_remaining();
+    // Why is nothing running, if nothing is?
+    let waiting = if remaining == 0 || busy {
+        None
+    } else {
+        recipes.iter().find_map(|r| {
+            let state = current.ledger.recipes.get(&r.slug)?;
+            if state.no_key {
+                Some("No model key is set. Add one in AI settings and the scan carries on.".to_string())
+            } else if state.blocked_until > now {
+                Some("The last run did not succeed. The scan tries again shortly.".to_string())
+            } else {
+                None
+            }
+        })
+    };
+    set_scan_status(app, |s| {
+        s.done = s.total.saturating_sub(remaining);
+        s.waiting = waiting;
+        if remaining == 0 {
+            s.state = "done".to_string();
+            s.current = None;
+        }
+    });
+}
+
+/// How many memory notes a run filed, from its journal.
+fn filed_by(vault: &Path, run_id: &str) -> usize {
+    let run_dir = vault.join(".solomd").join("agent-runs").join(run_id);
+    super::agent_zone::read_journal(&run_dir)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|e| e.action == "created" && e.tool.starts_with("create_"))
+                .count()
+        })
+        .unwrap_or(0)
 }

@@ -521,7 +521,16 @@ pub fn run() {
             recipe_runner::recipes_reject_run,
             #[cfg(not(target_os = "android"))]
             recipe_runner::recipes_undo_run,
+            #[cfg(not(target_os = "android"))]
             recipe_runner::recipes_set_default_ai,
+            #[cfg(not(target_os = "android"))]
+            on_change_runner::scan_plan,
+            #[cfg(not(target_os = "android"))]
+            on_change_runner::scan_start,
+            #[cfg(not(target_os = "android"))]
+            on_change_runner::scan_stop,
+            #[cfg(not(target_os = "android"))]
+            on_change_runner::scan_status,
             cookbook::cookbook_list,
             cookbook::cookbook_get,
             cookbook::cookbook_install,

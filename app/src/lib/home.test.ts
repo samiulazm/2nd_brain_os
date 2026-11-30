@@ -5,7 +5,12 @@ import {
   HOME_FIRST,
   HOME_ON_LAUNCH_KEY,
   absolutePath,
+  costText,
+  defaultScanSize,
   duePhrase,
+  scanActive,
+  scanSizes,
+  tokensText,
   feedbackChoices,
   hasVerdicts,
   hiddenCount,
@@ -95,4 +100,33 @@ test('home opens at launch unless switched off, and only with something to say',
     }),
     true,
   );
+});
+
+test('a scan offers sizes that fit what is waiting, and says what it will cost', () => {
+  assert.deepEqual(scanSizes(0), []);
+  assert.deepEqual(scanSizes(7), [7]);
+  assert.deepEqual(scanSizes(10), [10]);
+  assert.deepEqual(scanSizes(45), [10, 30, 45]);
+  assert.deepEqual(scanSizes(100), [10, 30, 100]);
+  assert.deepEqual(scanSizes(3200), [10, 30, 100, 500], 'never more than the cap in one go');
+  assert.equal(defaultScanSize(45), 10, 'a first try is small');
+  assert.equal(defaultScanSize(4), 4);
+  assert.equal(defaultScanSize(0), 0);
+
+  assert.equal(tokensText(950), '950');
+  assert.equal(tokensText(46313), '46k');
+  assert.equal(tokensText(1_250_000), '1.3M');
+
+  assert.equal(costText(0), '', 'unknown price: say nothing rather than $0');
+  assert.equal(costText(NaN), '');
+  assert.equal(costText(0.004), 'under $0.01');
+  assert.equal(costText(0.2237), '$0.22');
+  assert.equal(costText(3.14159), '$3.1');
+  assert.equal(costText(42.6), '$43');
+
+  assert.equal(scanActive(null), false);
+  assert.equal(scanActive({ state: 'idle', total: 0, done: 0, failed: 0, filed: 0 }), false);
+  assert.equal(scanActive({ state: 'starting', total: 0, done: 0, failed: 0, filed: 0 }), true);
+  assert.equal(scanActive({ state: 'running', total: 10, done: 3, failed: 0, filed: 4 }), true);
+  assert.equal(scanActive({ state: 'done', total: 10, done: 10, failed: 0, filed: 7 }), false);
 });

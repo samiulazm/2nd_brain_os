@@ -30,9 +30,17 @@ import { useHomeView } from '../composables/useHomeView';
 import { useI18n } from '../i18n';
 import {
   HOME_ON_LAUNCH_KEY,
+  STARTER_RECIPES,
   absolutePath,
+  costText,
+  defaultScanSize,
   duePhrase,
   feedbackChoices,
+  scanActive,
+  scanSizes,
+  tokensText,
+  type ScanPlan,
+  type ScanStatus,
   hasVerdicts,
   hiddenCount,
   homeOnLaunch,
@@ -65,6 +73,11 @@ const capturing = ref(false);
 const resolving = ref('');
 const summary = ref<FeedbackSummary | null>(null);
 const answering = ref('');
+// The vault scan.
+const scanPlan = ref<ScanPlan | null>(null);
+const scanSize = ref(0);
+const scan = ref<ScanStatus | null>(null);
+const scanBusy = ref(false);
 const onLaunch = ref(homeOnLaunch((k) => localStorage.getItem(k)));
 
 async function brain<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -88,12 +101,95 @@ async function refresh() {
     brief.value = b;
     review.value = r.review ?? [];
     summary.value = s;
+    if (!scanActive(scan.value)) void loadScanPlan();
     if (loops.value) await loadLoops();
     failed.value = '';
   } catch (e) {
     failed.value = String(e);
   } finally {
     loading.value = false;
+  }
+}
+
+/** What a scan of `scanSize` notes would cover and cost. Sends nothing. */
+async function loadScanPlan() {
+  if (!folder.value) {
+    scanPlan.value = null;
+    return;
+  }
+  try {
+    // First ask with no limit worth mentioning, to learn how many notes wait.
+    if (!scanSize.value) {
+      const all = await invoke<ScanPlan>('scan_plan', { workspace: folder.value, limit: 1 });
+      scanSize.value = defaultScanSize(all.not_yet);
+      if (!all.has_recipe || !all.not_yet) {
+        scanPlan.value = all;
+        return;
+      }
+    }
+    scanPlan.value = await invoke<ScanPlan>('scan_plan', { workspace: folder.value, limit: scanSize.value });
+  } catch {
+    scanPlan.value = null; // a build without the scan
+  }
+}
+
+function pickScanSize(n: number) {
+  scanSize.value = n;
+  void loadScanPlan();
+}
+
+async function startScan() {
+  if (!folder.value || scanBusy.value || !scanSize.value) return;
+  scanBusy.value = true;
+  try {
+    scan.value = await invoke<ScanStatus>('scan_start', { workspace: folder.value, limit: scanSize.value });
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    scanBusy.value = false;
+  }
+}
+
+async function stopScan() {
+  try {
+    scan.value = await invoke<ScanStatus>('scan_stop');
+  } catch (e) {
+    toasts.error(String(e));
+  }
+}
+
+/** Put the commitment catcher and the daily brief into this folder. */
+async function turnOnAgents() {
+  if (!folder.value || scanBusy.value) return;
+  scanBusy.value = true;
+  try {
+    const have = await invoke<{ slug: string }[]>('recipes_list', { workspace: folder.value });
+    const slugs = new Set(have.map((r) => r.slug));
+    for (const stem of STARTER_RECIPES) {
+      // '12-commitment-catcher' installs as 'commitment-catcher'.
+      if (!slugs.has(stem.replace(/^\d+-/, ''))) {
+        await invoke('cookbook_install', { workspace: folder.value, fileStem: stem });
+      }
+    }
+    await invoke('recipes_list', { workspace: folder.value });
+    toasts.success(t('home.scanTurnedOn'));
+    scanSize.value = 0;
+    await loadScanPlan();
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    scanBusy.value = false;
+  }
+}
+
+function onScanProgress(status: ScanStatus) {
+  const wasActive = scanActive(scan.value);
+  scan.value = status;
+  if (wasActive && !scanActive(status)) {
+    // Finished or stopped: what is left to scan has changed.
+    scanSize.value = 0;
+    void loadScanPlan();
+    scheduleRefresh();
   }
 }
 
@@ -184,6 +280,7 @@ watch(onLaunch, (v) => {
 // A note changed somewhere (a capture, a run, an edit): show the new state,
 // but not once per file of a burst.
 let unlistenIndex: UnlistenFn | null = null;
+let unlistenScan: UnlistenFn | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleRefresh() {
   if (refreshTimer) clearTimeout(refreshTimer);
@@ -193,6 +290,8 @@ function scheduleRefresh() {
 watch(folder, () => {
   loops.value = null;
   showAll.value = false;
+  scanSize.value = 0;
+  scanPlan.value = null;
   void refresh();
 });
 
@@ -200,12 +299,16 @@ onMounted(async () => {
   void refresh();
   try {
     unlistenIndex = await listen('solomd://index-updated', scheduleRefresh);
+    unlistenScan = await listen<ScanStatus>('solomd://scan-progress', (e) => onScanProgress(e.payload));
+    // A scan may already be running: it carries on when Home is closed.
+    scan.value = await invoke<ScanStatus>('scan_status').catch(() => null);
   } catch {
     /* browser preview: no events */
   }
 });
 onBeforeUnmount(() => {
   unlistenIndex?.();
+  unlistenScan?.();
   if (refreshTimer) clearTimeout(refreshTimer);
 });
 </script>
@@ -321,6 +424,101 @@ onBeforeUnmount(() => {
               </span>
             </li>
           </ul>
+        </template>
+      </section>
+
+      <!-- Notes that were here before the app -->
+      <section v-if="scanPlan || scan" class="home__section" aria-labelledby="home-scan" data-testid="home-scan">
+        <h2 id="home-scan" class="home__h2">{{ t('home.scanHeading') }}</h2>
+
+        <template v-if="scan && scanActive(scan)">
+          <p class="home__reason">
+            {{ t('home.scanRunning', { done: scan.done, total: scan.total, filed: scan.filed }) }}
+          </p>
+          <p v-if="scan.current" class="home__hint">{{ t('home.scanReading', { note: scan.current }) }}</p>
+          <p v-if="scan.waiting" class="home__hint">{{ scan.waiting }}</p>
+          <div class="home__row">
+            <button class="home__btn" type="button" data-scan="stop" @click="stopScan">
+              {{ t('home.scanStop') }}
+            </button>
+          </div>
+        </template>
+
+        <template v-else>
+          <p v-if="scan && (scan.state === 'done' || scan.state === 'stopped') && scan.total" class="home__reason" data-scan="result">
+            {{
+              t(scan.state === 'done' ? 'home.scanDone' : 'home.scanStopped', {
+                done: scan.done,
+                filed: scan.filed,
+              })
+            }}
+          </p>
+
+          <template v-if="scanPlan && !scanPlan.has_recipe">
+            <p class="home__reason">{{ t('home.scanNoRecipe') }}</p>
+            <div class="home__row">
+              <button
+                class="home__btn home__btn--primary"
+                type="button"
+                data-scan="turn-on"
+                :disabled="scanBusy"
+                @click="turnOnAgents"
+              >
+                {{ t('home.scanTurnOn') }}
+              </button>
+            </div>
+          </template>
+
+          <p v-else-if="scanPlan && scanPlan.not_yet === 0" class="home__calm">
+            {{ t('home.scanNothing', { n: scanPlan.already_done }) }}
+          </p>
+
+          <template v-else-if="scanPlan">
+            <p class="home__reason">{{ t('home.scanWaiting', { n: scanPlan.not_yet }) }}</p>
+            <div class="home__row" role="group" :aria-label="t('home.scanHowMany')">
+              <span class="home__hint">{{ t('home.scanHowMany') }}</span>
+              <button
+                v-for="n in scanSizes(scanPlan.not_yet)"
+                :key="n"
+                class="home__answer"
+                :class="{ 'home__answer--on': n === scanSize }"
+                type="button"
+                :data-scan-size="n"
+                :aria-pressed="n === scanSize"
+                @click="pickScanSize(n)"
+              >
+                {{ n === scanPlan.not_yet ? t('home.scanAll', { n }) : n }}
+              </button>
+            </div>
+            <p class="home__hint" data-scan="estimate">
+              {{
+                t('home.scanEstimate', {
+                  runs: scanPlan.runs,
+                  tokens: tokensText(scanPlan.est_tokens_in + scanPlan.est_tokens_out),
+                  model: scanPlan.model || scanPlan.provider,
+                })
+              }}
+              <template v-if="costText(scanPlan.est_cost_usd)">
+                {{ t('home.scanCost', { cost: costText(scanPlan.est_cost_usd) }) }}
+              </template>
+              <template v-else>{{ t('home.scanCostUnknown') }}</template>
+            </p>
+            <p v-if="scanPlan.key_missing" class="home__hint">{{ t('home.scanNoKey') }}</p>
+            <div class="home__row">
+              <button
+                class="home__btn home__btn--primary"
+                type="button"
+                data-scan="start"
+                :disabled="scanBusy || scanPlan.key_missing || !scanPlan.runs"
+                @click="startScan"
+              >
+                {{ t('home.scanStart', { n: scanPlan.runs }) }}
+              </button>
+              <span v-if="scanPlan.too_large" class="home__hint">
+                {{ t('home.scanTooLarge', { n: scanPlan.too_large }) }}
+              </span>
+            </div>
+          </template>
         </template>
       </section>
 
@@ -489,6 +687,10 @@ onBeforeUnmount(() => {
 .home__answer:hover:not(:disabled) {
   color: var(--text);
   border-color: var(--text-muted);
+}
+.home__answer--on {
+  color: var(--text);
+  border-color: var(--accent, var(--text-muted));
 }
 .home__answer:disabled {
   opacity: 0.5;

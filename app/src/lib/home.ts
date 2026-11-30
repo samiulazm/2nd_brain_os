@@ -158,3 +158,76 @@ export function homeOnLaunch(read: (key: string) => string | null): boolean {
 export function worthOpening(brief: Pick<Brief, 'items' | 'waiting_for_review'> | null): boolean {
   return !!brief && (brief.items.length > 0 || brief.waiting_for_review > 0);
 }
+
+// ---------------------------------------------------------------------------
+// The vault scan
+// ---------------------------------------------------------------------------
+
+/** What a scan would cover and roughly cost (`scan_plan`). */
+export interface ScanPlan {
+  has_recipe: boolean;
+  not_yet: number;
+  runs: number;
+  already_done: number;
+  too_large: number;
+  est_tokens_in: number;
+  est_tokens_out: number;
+  est_cost_usd: number;
+  provider: string;
+  model: string;
+  key_missing: boolean;
+}
+
+/** Where a scan stands (`scan_status`, and the `solomd://scan-progress` event). */
+export interface ScanStatus {
+  state: 'idle' | 'starting' | 'running' | 'done' | 'stopped' | string;
+  total: number;
+  done: number;
+  failed: number;
+  filed: number;
+  current?: string | null;
+  waiting?: string | null;
+}
+
+/** The bundled recipes a vault needs for the loop to turn. */
+export const STARTER_RECIPES = ['12-commitment-catcher', '14-daily-brief'] as const;
+
+/**
+ * The sizes offered for a scan: 10, 30 and 100, as far as there are that
+ * many notes, and never more choices than make a difference. With 45 notes
+ * waiting the choices are 10, 30 and 45.
+ */
+export function scanSizes(notYet: number): number[] {
+  if (notYet <= 0) return [];
+  const sizes = [10, 30, 100].filter((n) => n < notYet);
+  sizes.push(Math.min(notYet, 500));
+  return sizes;
+}
+
+/** The size picked when the user has not chosen: small, so a first try is cheap. */
+export function defaultScanSize(notYet: number): number {
+  return scanSizes(notYet)[0] ?? 0;
+}
+
+export function scanActive(status: ScanStatus | null): boolean {
+  return !!status && (status.state === 'starting' || status.state === 'running');
+}
+
+/** `46313` → `46k`; `1250000` → `1.3M`. */
+export function tokensText(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(Math.max(0, Math.round(n)));
+}
+
+/**
+ * A cost estimate as text, or '' when the model's price is not known. It is
+ * an estimate, so it is rounded like one: two digits that mean something.
+ */
+export function costText(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '';
+  if (usd < 0.01) return 'under $0.01';
+  if (usd < 1) return `$${usd.toFixed(2)}`;
+  if (usd < 10) return `$${usd.toFixed(1)}`;
+  return `$${Math.round(usd)}`;
+}
