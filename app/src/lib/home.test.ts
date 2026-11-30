@@ -5,7 +5,14 @@ import {
   HOME_FIRST,
   HOME_ON_LAUNCH_KEY,
   absolutePath,
+  cleanGoals,
   costText,
+  markSetupSeen,
+  openHomeAtLaunch,
+  setupComplete,
+  setupOpenSteps,
+  setupSeen,
+  setupSeenKey,
   defaultScanSize,
   duePhrase,
   scanActive,
@@ -129,4 +136,40 @@ test('a scan offers sizes that fit what is waiting, and says what it will cost',
   assert.equal(scanActive({ state: 'starting', total: 0, done: 0, failed: 0, filed: 0 }), true);
   assert.equal(scanActive({ state: 'running', total: 10, done: 3, failed: 0, filed: 4 }), true);
   assert.equal(scanActive({ state: 'done', total: 10, done: 10, failed: 0, filed: 7 }), false);
+});
+
+test('setup is three required steps, and a folder remembers it was done', () => {
+  const fresh = { goals: 0, modelConnected: false, agentsOn: false, startAtLogin: false };
+  assert.equal(setupComplete(null), false);
+  assert.equal(setupComplete(fresh), false);
+  assert.equal(setupOpenSteps(fresh), 3);
+  assert.equal(setupOpenSteps({ ...fresh, goals: 2 }), 2);
+  const done = { goals: 1, modelConnected: true, agentsOn: true, startAtLogin: false };
+  assert.equal(setupComplete(done), true, 'start at login is an offer, not a step');
+  assert.equal(setupComplete({ ...done, startAtLogin: null }), true);
+  assert.equal(setupOpenSteps(done), 0);
+
+  assert.deepEqual(cleanGoals(['  Launch   the beta ', '', 'launch the BETA', 'Stay close to family']), ['Launch the beta', 'Stay close to family']);
+  assert.deepEqual(cleanGoals(['a', 'b', 'c', 'd']), ['a', 'b', 'c']);
+  assert.deepEqual(cleanGoals(['', '   ']), []);
+
+  // The same folder, however it is spelled, is one folder.
+  assert.equal(setupSeenKey('D:/Notes/'), setupSeenKey('d:\\notes'));
+  assert.notEqual(setupSeenKey('D:/Notes'), setupSeenKey('D:/Other'));
+  const store = new Map<string, string>();
+  const read = (k: string) => store.get(k) ?? null;
+  assert.equal(setupSeen('D:/Notes', read), false);
+  markSetupSeen('D:/Notes', (k, v) => store.set(k, v));
+  assert.equal(setupSeen('d:\\notes\\', read), true);
+  assert.equal(setupSeen('D:/Other', read), false);
+  assert.equal(setupSeen('D:/Notes', () => { throw new Error('blocked'); }), false);
+
+  // Home opens by itself for a folder that was never set up, even with nothing to show.
+  const nothing = { items: [], waiting_for_review: 0 };
+  assert.equal(openHomeAtLaunch(nothing, 'D:/Other', read), true);
+  assert.equal(openHomeAtLaunch(nothing, 'D:/Notes', read), false, 'set up, and nothing to say');
+  assert.equal(openHomeAtLaunch({ items: [], waiting_for_review: 1 }, 'D:/Notes', read), true);
+  // ...unless the user switched the auto-open off.
+  store.set('prodigy.home.onLaunch', '0');
+  assert.equal(openHomeAtLaunch(nothing, 'D:/Other', read), false);
 });

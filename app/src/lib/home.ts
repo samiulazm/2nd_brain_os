@@ -231,3 +231,82 @@ export function costText(usd: number): string {
   if (usd < 10) return `$${usd.toFixed(1)}`;
   return `$${Math.round(usd)}`;
 }
+
+// ---------------------------------------------------------------------------
+// First-run setup
+// ---------------------------------------------------------------------------
+
+/** What the setup panel knows about a folder. */
+export interface SetupState {
+  /** How many goal notes the folder has. */
+  goals: number;
+  /** A model key is stored for the chosen provider (or the provider needs none). */
+  modelConnected: boolean;
+  /** The commitment catcher and the daily brief are installed in the folder. */
+  agentsOn: boolean;
+  /** Start at login; null where the platform has no such thing. */
+  startAtLogin: boolean | null;
+}
+
+/** The three steps that must be done; start at login is only an offer. */
+export function setupComplete(s: SetupState | null): boolean {
+  return !!s && s.goals > 0 && s.modelConnected && s.agentsOn;
+}
+
+/** How many of the three required steps are still open. */
+export function setupOpenSteps(s: SetupState): number {
+  return [s.goals > 0, s.modelConnected, s.agentsOn].filter((done) => !done).length;
+}
+
+/**
+ * The goals a user typed, ready to save: trimmed, without empty lines, the
+ * same goal only once whatever its capitals, and at most three.
+ */
+export function cleanGoals(inputs: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of inputs) {
+    const title = raw.replace(/\s+/g, ' ').trim();
+    const key = title.toLowerCase();
+    if (!title || seen.has(key)) continue;
+    seen.add(key);
+    out.push(title);
+    if (out.length === 3) break;
+  }
+  return out;
+}
+
+/** Remembered per folder: the setup panel was finished or hidden there. */
+export function setupSeenKey(folder: string): string {
+  return `prodigy.setup.seen:${normPath(folder).replace(/\/+$/, '')}`;
+}
+
+export function setupSeen(folder: string, read: (key: string) => string | null): boolean {
+  try {
+    return read(setupSeenKey(folder)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markSetupSeen(folder: string, write: (key: string, value: string) => void): void {
+  try {
+    write(setupSeenKey(folder), '1');
+  } catch {
+    /* storage blocked: the panel shows again next time, which is harmless */
+  }
+}
+
+/**
+ * Open Home at launch? When it has something to say, and also for a folder
+ * that has not been set up yet: a new user must land on the setup panel,
+ * not on an empty editor.
+ */
+export function openHomeAtLaunch(
+  brief: Pick<Brief, 'items' | 'waiting_for_review'> | null,
+  folder: string,
+  read: (key: string) => string | null,
+): boolean {
+  if (!homeOnLaunch(read)) return false;
+  return worthOpening(brief) || !setupSeen(folder, read);
+}

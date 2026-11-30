@@ -28,6 +28,7 @@ import { useToastsStore } from '../stores/toasts';
 import { useFiles } from '../composables/useFiles';
 import { useHomeView } from '../composables/useHomeView';
 import { useI18n } from '../i18n';
+import HomeSetup from './HomeSetup.vue';
 import {
   HOME_ON_LAUNCH_KEY,
   STARTER_RECIPES,
@@ -38,6 +39,7 @@ import {
   feedbackChoices,
   scanActive,
   scanSizes,
+  setupSeen,
   tokensText,
   type ScanPlan,
   type ScanStatus,
@@ -78,6 +80,11 @@ const scanPlan = ref<ScanPlan | null>(null);
 const scanSize = ref(0);
 const scan = ref<ScanStatus | null>(null);
 const scanBusy = ref(false);
+// The setup panel: shown until this folder was set up, or the user hid it.
+const setupHidden = ref(false);
+const showSetup = computed(
+  () => !!folder.value && !setupHidden.value && !setupSeen(folder.value, (k) => localStorage.getItem(k)),
+);
 const onLaunch = ref(homeOnLaunch((k) => localStorage.getItem(k)));
 
 async function brain<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -288,6 +295,7 @@ function scheduleRefresh() {
 }
 
 watch(folder, () => {
+  setupHidden.value = false;
   loops.value = null;
   showAll.value = false;
   scanSize.value = 0;
@@ -323,6 +331,14 @@ onBeforeUnmount(() => {
         {{ t('home.backToNotes') }}
       </button>
     </header>
+
+    <HomeSetup
+      v-if="folder && showSetup"
+      :folder="folder"
+      :turn-on="turnOnAgents"
+      @changed="refresh"
+      @hidden="setupHidden = true"
+    />
 
     <p v-if="!folder" class="home__empty">{{ t('home.noFolder') }}</p>
     <p v-else-if="failed" class="home__empty">{{ t('home.failed', { error: failed }) }}</p>

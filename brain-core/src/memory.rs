@@ -1739,6 +1739,101 @@ pub fn feedback_summary(workspace: &Path) -> Value {
     })
 }
 
+// ---------------------------------------------------------------------------
+// First-run setup: goals and what the user wants help with
+// ---------------------------------------------------------------------------
+//
+// A goal is the user's own statement of what they are working towards. It
+// is what "one action for your main goal" in the brief is measured against,
+// so a vault with no goals gets a thinner brief. Goals are written by the
+// user (the setup panel on Home), never by an agent: there is deliberately
+// no agent tool for creating one.
+
+/// A vault never needs more than a handful of goals at setup.
+pub const SETUP_MAX_GOALS: usize = 3;
+/// Where the user's own words about what they want help with are kept.
+pub const PROFILE_NOTE: &str = "brain/about-me.md";
+
+pub struct NewGoal<'a> {
+    pub title: &'a str,
+    /// Why it matters, in the user's words. Optional.
+    pub why: Option<&'a str>,
+}
+
+/// Write a goal note under `brain/goals/`. Refuses an empty title and a
+/// second goal with the same title, whatever its status.
+pub fn create_goal(workspace: &Path, g: &NewGoal) -> Result<Created, String> {
+    let title = g.title.trim();
+    if title.is_empty() {
+        return Err("title must not be empty".into());
+    }
+    if title.chars().count() > 160 {
+        return Err("a goal should fit on one line (160 characters at most)".into());
+    }
+    let wanted = norm(title);
+    if let Some(existing) = load_objects(workspace, Some("goal"))
+        .into_iter()
+        .find(|o| norm(&o.title) == wanted)
+    {
+        return Err(format!("already recorded: {}", existing.rel_path));
+    }
+    let why = g.why.map(str::trim).filter(|w| !w.is_empty());
+    let mut fm = format!(
+        "---\ntype: goal\ntitle: {}\nstatus: active\ncreated: {}\n",
+        yaml_str(title),
+        format_date(today_days())
+    );
+    if let Some(w) = why {
+        fm.push_str(&format!("why: {}\n", yaml_str(w)));
+    }
+    fm.push_str("---\n\n");
+    let mut body = format!("{fm}# {title}\n");
+    if let Some(w) = why {
+        body.push_str(&format!("\n{w}\n"));
+    }
+    let path = write_new(workspace, &format!("{BRAIN_DIR}/goals"), &slugify(title), &body)?;
+    Ok(Created { path, source_verified: None })
+}
+
+/// Save what the user said they keep losing track of, as a plain note of
+/// their own. Saving again replaces the text and nothing else in the note.
+pub fn save_profile(workspace: &Path, losing_track_of: &str) -> Result<String, String> {
+    let text = losing_track_of.trim();
+    if text.is_empty() {
+        return Err("nothing to save".into());
+    }
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace not accessible: {e}"))?;
+    let path = ws.join(PROFILE_NOTE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    let content = format!(
+        "# About me\n\n## What I keep losing track of\n\n{text}\n"
+    );
+    std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(PROFILE_NOTE.to_string())
+}
+
+/// What the setup panel needs to know about a vault: is there anything of
+/// the user's own in it yet?
+pub fn setup_state(workspace: &Path) -> Value {
+    let objects = load_objects(workspace, None);
+    let count = |kind: &str| objects.iter().filter(|o| o.kind == kind).count();
+    let goals: Vec<Value> = objects
+        .iter()
+        .filter(|o| o.kind == "goal")
+        .map(|o| serde_json::json!({ "title": o.title, "path": o.rel_path, "status": o.status }))
+        .collect();
+    serde_json::json!({
+        "goals": goals,
+        "commitments": count("commitment"),
+        "opportunities": count("opportunity"),
+        "has_profile": workspace.join(PROFILE_NOTE).is_file(),
+    })
+}
+
 /// Statuses each kind accepts in `set_status`.
 pub fn allowed_statuses(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -2494,6 +2589,57 @@ mod tests {
         assert_eq!(feedback_summary(&empty)["precision"], Value::Null);
         let _ = std::fs::remove_dir_all(&v);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn setup_writes_the_users_goals_and_their_own_words() {
+        let v = vault("setup");
+        let empty = setup_state(&v);
+        assert_eq!(empty["goals"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["has_profile"], false);
+
+        let made = create_goal(&v, &NewGoal { title: "  Launch the beta  ", why: Some("Prove people want this") }).unwrap();
+        assert_eq!(made.path, "brain/goals/launch-the-beta.md");
+        let raw = std::fs::read_to_string(v.join(&made.path)).unwrap();
+        let (fm, body) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["type"], "goal");
+        assert_eq!(fm["title"], "Launch the beta");
+        assert_eq!(fm["status"], "active");
+        assert_eq!(fm["why"], "Prove people want this");
+        // The user wrote it: nothing marks it as an agent's.
+        assert!(fm.get("origin").is_none() && fm.get("confirmed").is_none());
+        assert!(body.contains("# Launch the beta") && body.contains("Prove people want this"));
+
+        create_goal(&v, &NewGoal { title: "Stay close to family", why: None }).unwrap();
+        // The same goal twice, an empty one, and one that is really a paragraph.
+        assert!(create_goal(&v, &NewGoal { title: "launch the BETA!", why: None }).unwrap_err().contains("already recorded"));
+        assert!(create_goal(&v, &NewGoal { title: "   ", why: None }).is_err());
+        assert!(create_goal(&v, &NewGoal { title: &"x".repeat(161), why: None }).unwrap_err().contains("one line"));
+
+        // A goal is something the rest of the memory layer can use at once.
+        let ctx = goal_context(&v, today(), "launch the beta").unwrap();
+        assert_eq!(ctx["goal"]["title"], "Launch the beta");
+        assert_eq!(ctx["goal"]["why"], "Prove people want this");
+
+        assert_eq!(save_profile(&v, "  Promises I make in meetings.\nFollow-ups.  ").unwrap(), "brain/about-me.md");
+        let about = std::fs::read_to_string(v.join("brain/about-me.md")).unwrap();
+        assert!(about.contains("## What I keep losing track of\n\nPromises I make in meetings.\nFollow-ups.\n"), "{about}");
+        // Saving again replaces it; saving nothing is refused.
+        save_profile(&v, "Deadlines.").unwrap();
+        let about = std::fs::read_to_string(v.join("brain/about-me.md")).unwrap();
+        assert!(about.contains("Deadlines.") && !about.contains("meetings"), "{about}");
+        assert!(save_profile(&v, " \n ").is_err());
+
+        let state = setup_state(&v);
+        let titles: Vec<&str> = state["goals"].as_array().unwrap().iter().map(|g| g["title"].as_str().unwrap()).collect();
+        assert_eq!(titles.len(), 2);
+        assert!(titles.contains(&"Launch the beta") && titles.contains(&"Stay close to family"));
+        assert_eq!(state["has_profile"], true);
+        assert_eq!(state["commitments"], 0);
+        // The note about the user is a plain note, not a memory object.
+        assert!(load_objects(&v, None).iter().all(|o| o.rel_path != "brain/about-me.md"));
+        let _ = std::fs::remove_dir_all(&v);
     }
 
     #[test]

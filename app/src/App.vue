@@ -46,7 +46,7 @@ import { BASES_OPEN_EVENT, BASES_CLOSE_EVENT } from './composables/useBasesView'
 const InboxView = defineAsyncComponent(() => import('./components/InboxView.vue'));
 import { INBOX_OPEN_EVENT, INBOX_CLOSE_EVENT } from './composables/useInboxView';
 import { HOME_OPEN_EVENT, HOME_CLOSE_EVENT } from './composables/useHomeView';
-import { homeOnLaunch, worthOpening, type Brief } from './lib/home';
+import { openHomeAtLaunch, type Brief } from './lib/home';
 import { providerById, type ProviderId } from './lib/ai-providers';
 import HomeView from './components/HomeView.vue';
 // v4.6.1 F2 — Type lens (center-pane filtered view of one type's members).
@@ -1038,15 +1038,23 @@ watchEffect(() => {
 // notes starts in the editor as before, and the user can switch this off
 // on the Home screen itself.
 let homeLaunchChecked = false;
+// When Home was opened by the app itself at launch. Restoring the last
+// session's tabs in the same moments must not close it again.
+let homeOpenedAtLaunch = 0;
 watchEffect(() => {
   const folder = workspace.currentFolder;
   if (homeLaunchChecked || !folder || isMobile()) return;
   if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
   homeLaunchChecked = true;
-  if (!homeOnLaunch((k) => localStorage.getItem(k))) return;
+  const read = (k: string) => localStorage.getItem(k);
   invoke<Brief>('brain_tool', { workspace: folder, tool: 'get_daily_brief', args: {} })
     .then((brief) => {
-      if (worthOpening(brief)) homeOpen.value = true;
+      // Also for a folder that was never set up: a new user must land on
+      // the setup panel, not on an empty editor.
+      if (openHomeAtLaunch(brief, folder, read)) {
+        homeOpenedAtLaunch = Date.now();
+        homeOpen.value = true;
+      }
     })
     .catch(() => {});
 });
@@ -2090,7 +2098,9 @@ function onLeaveCenterOverlay() {
   if (basesOpen.value) basesOpen.value = false;
   if (typeLensOpen.value) typeLensOpen.value = false;
   if (viewOpen.value) viewOpen.value = false;
-  if (homeOpen.value) homeOpen.value = false;
+  // A note being opened leaves Home, except the tabs the app restores by
+  // itself right after it put Home up at launch.
+  if (homeOpen.value && Date.now() - homeOpenedAtLaunch > 4000) homeOpen.value = false;
 }
 
 window.addEventListener('solomd:wiki-open', onWikiOpen as EventListener);

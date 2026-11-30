@@ -526,6 +526,52 @@ fn give_feedback(workspace: &Path, path: &str, feedback: &str) -> Result<Value, 
     memory::give_feedback(workspace, &abs, feedback)
 }
 
+/// What the setup panel on Home needs to know about a vault: the goals in
+/// it, and whether there is anything of the user's own yet.
+#[tauri::command]
+pub async fn brain_setup_state(workspace: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || memory::setup_state(&ws))
+        .await
+        .map_err(|e| format!("brain_setup_state join: {e}"))
+}
+
+/// Write one of the user's goals as a note under `brain/goals/`. A command
+/// for the setup panel: goals are the user's to state, so there is no agent
+/// tool that creates one.
+#[tauri::command]
+pub async fn brain_create_goal(
+    workspace: String,
+    title: String,
+    why: Option<String>,
+) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        let created = memory::create_goal(
+            &ws,
+            &memory::NewGoal {
+                title: &title,
+                why: why.as_deref(),
+            },
+        )?;
+        Ok(json!({ "ok": true, "path": created.path }))
+    })
+    .await
+    .map_err(|e| format!("brain_create_goal join: {e}"))?
+}
+
+/// Save what the user said they keep losing track of, as their own note.
+#[tauri::command]
+pub async fn brain_save_profile(workspace: String, text: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = memory::save_profile(&ws, &text)?;
+        Ok(json!({ "ok": true, "path": path }))
+    })
+    .await
+    .map_err(|e| format!("brain_save_profile join: {e}"))?
+}
+
 /// How the items agents filed have fared with the user: how many were kept,
 /// let go or marked wrong, and the share judged right.
 #[tauri::command]
@@ -659,7 +705,7 @@ mod tests {
 
         // Outside the vault, and not offered to agents under any name.
         assert!(give_feedback(&vault, "../outside.md", "done").is_err());
-        for name in ["brain_feedback", "give_feedback", "feedback"] {
+        for name in ["brain_feedback", "give_feedback", "feedback", "create_goal", "brain_create_goal", "save_profile"] {
             assert!(dispatch(&vault, name, &json!({})).is_none(), "{name} must not be an agent tool");
             assert!(descriptor(name).is_none());
         }
