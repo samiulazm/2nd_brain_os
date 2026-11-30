@@ -62,11 +62,24 @@ pub struct JournalEntry {
     pub tool: String,
 }
 
+/// A create call that a check refused during a run. Kept until the run
+/// ends, when whatever was not filed some other way is offered for review.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub tool: String,
+    pub args: Value,
+    pub error: String,
+}
+
+/// A run that is refused this often is not going to produce a useful queue.
+const MAX_REFUSALS: usize = 20;
+
 struct ActiveRun {
     run_id: String,
     run_dir: PathBuf,
     entries: Vec<JournalEntry>,
     backups: u32,
+    refusals: Vec<Refusal>,
 }
 
 /// One zone run at most per vault. The recipe runner serialises runs, so a
@@ -87,8 +100,31 @@ pub fn begin(workspace: &Path, run_id: &str, run_dir: &Path) {
             run_dir: run_dir.to_path_buf(),
             entries: Vec::new(),
             backups: 0,
+            refusals: Vec::new(),
         },
     );
+}
+
+/// Remember a refused proposal for the run in progress. Does nothing when
+/// no zone run is active in this vault.
+pub fn note_refusal(workspace: &Path, tool: &str, args: &Value, error: &str) {
+    if let Some(run) = active().get_mut(workspace) {
+        if run.refusals.len() < MAX_REFUSALS {
+            run.refusals.push(Refusal {
+                tool: tool.to_string(),
+                args: args.clone(),
+                error: error.to_string(),
+            });
+        }
+    }
+}
+
+/// Hand over the refused proposals collected so far, in order.
+pub fn take_refusals(workspace: &Path) -> Vec<Refusal> {
+    active()
+        .get_mut(workspace)
+        .map(|run| std::mem::take(&mut run.refusals))
+        .unwrap_or_default()
 }
 
 /// Stop journalling and save the journal into the run folder. Returns what

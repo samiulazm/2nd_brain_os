@@ -32,6 +32,7 @@ pub const READ: &[&str] = &[
     "list_opportunities",
     "get_goal_context",
     "build_context_pack",
+    "list_review_queue",
 ];
 
 // Only the consistency test below reads this list; the agent's own lists
@@ -93,6 +94,15 @@ pub fn descriptor(name: &str) -> Option<(&'static str, Value)> {
                     "topic": { "type": "string", "description": "What the pack is about, in a few words." },
                     "purpose": { "type": "string", "description": "What the pack will be used for." },
                     "token_budget": { "type": "integer", "description": "Approximate size limit in tokens. Default 2000, max 50000." }
+                }
+            }),
+        ),
+        "list_review_queue" => (
+            "List what an agent proposed that a check refused and that is waiting for the user's decision: for example a commitment whose quoted sentence was not found in its source note, or one with a date that could not be read. Each item has its title, what was proposed, the reason it was not filed, and its source. Read-only: only the user can accept or dismiss an item, in the app.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "include_resolved": { "type": "boolean", "description": "Also list items the user already accepted or dismissed. Default false." }
                 }
             }),
         ),
@@ -211,9 +221,14 @@ pub fn dispatch(workspace: &Path, tool: &str, args: &Value) -> Option<Result<Val
         "list_opportunities" => list_opportunities(workspace, args),
         "get_goal_context" => get_goal_context(workspace, args),
         "build_context_pack" => build_context_pack(workspace, args),
+        "list_review_queue" => list_review_queue(workspace, args),
         "create_capture" => create_capture(workspace, args),
-        "create_commitment" => create_commitment(workspace, args),
-        "create_opportunity" => create_opportunity(workspace, args),
+        "create_commitment" => {
+            remember_refusal(workspace, tool, args, create_commitment(workspace, args))
+        }
+        "create_opportunity" => {
+            remember_refusal(workspace, tool, args, create_opportunity(workspace, args))
+        }
         "set_memory_status" => set_memory_status(workspace, args),
         _ => return None,
     })
@@ -274,6 +289,68 @@ fn build_context_pack(workspace: &Path, args: &Value) -> Result<Value, String> {
         text(args, "purpose"),
         budget,
     )
+}
+
+fn list_review_queue(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let items = memory::review_queue(workspace, flag(args, "include_resolved"));
+    Ok(json!({ "count": items.len(), "review": items }))
+}
+
+/// Inside a direct-write run, keep a proposal that a check refused, so it
+/// can be offered to the user once the run is over. The model still gets
+/// the refusal and may correct its call; [`file_refusals`] drops whatever
+/// was filed after all.
+fn remember_refusal(
+    workspace: &Path,
+    tool: &str,
+    args: &Value,
+    result: Result<Value, String>,
+) -> Result<Value, String> {
+    if let Err(e) = &result {
+        if memory::refusal_is_reviewable(e) {
+            super::agent_zone::note_refusal(workspace, tool, args, e);
+        }
+    }
+    result
+}
+
+/// Turn the proposals refused during the current direct-write run into
+/// review items under `brain/review/`. Called by the recipe runner just
+/// before the run ends, while the run's journal is still open, so the new
+/// notes are part of the run and Undo takes them back with the rest.
+/// Returns the paths written.
+pub fn file_refusals(workspace: &Path) -> Vec<String> {
+    use super::agent_zone;
+    let Some(run_id) = agent_zone::active_run_id(workspace) else {
+        return Vec::new();
+    };
+    let mut filed = Vec::new();
+    for refusal in agent_zone::take_refusals(workspace) {
+        let proposed = match refusal.tool.as_str() {
+            "create_commitment" => "commitment",
+            "create_opportunity" => "opportunity",
+            _ => continue,
+        };
+        let Ok(Some(pending)) = agent_zone::before_write(workspace, "file_review", &json!({})) else {
+            continue;
+        };
+        let review = memory::NewReview {
+            proposed,
+            reason: &refusal.error,
+            args: &refusal.args,
+            origin: Some(&run_id),
+        };
+        match memory::file_review(workspace, &review) {
+            Ok(Some(path)) => {
+                agent_zone::after_write(workspace, pending, "file_review", &json!({ "path": path }));
+                filed.push(path);
+            }
+            // Filed after all, already waiting, or already answered.
+            Ok(None) => {}
+            Err(e) => eprintln!("review queue: could not keep a refused item: {e}"),
+        }
+    }
+    filed
 }
 
 fn create_capture(workspace: &Path, args: &Value) -> Result<Value, String> {
@@ -381,6 +458,28 @@ pub async fn brain_tool(
     .map_err(|e| format!("brain_tool join: {e}"))?
 }
 
+/// The user's answer to a review item: `accept` or `dismiss`.
+///
+/// Deliberately a command for the app's own screens and not an agent tool.
+/// Accepting files an item without the check that refused it, so an agent
+/// that could call this would be able to wave its own proposals through.
+#[tauri::command]
+pub async fn brain_review_resolve(
+    workspace: String,
+    path: String,
+    decision: String,
+) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || resolve_review(&ws, &path, &decision))
+        .await
+        .map_err(|e| format!("brain_review_resolve join: {e}"))?
+}
+
+fn resolve_review(workspace: &Path, path: &str, decision: &str) -> Result<Value, String> {
+    let abs = memory::resolve_existing(workspace, path)?;
+    memory::resolve_review(workspace, &abs, decision)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -388,6 +487,102 @@ pub async fn brain_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_proposals_of_a_run_are_kept_for_review() {
+        use super::super::{agent_tools, agent_zone};
+
+        let vault = std::env::temp_dir().join(format!("prodigy-review-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Daily")).unwrap();
+        std::fs::write(
+            vault.join("Daily/2026-12-01.md"),
+            "I'll send Anna the deck by Friday.\nBen wants an answer on the contract.\n",
+        )
+        .unwrap();
+        let call = |tool: &str, args: Value| agent_tools::dispatch_tool_inner(&vault, tool, args);
+
+        // Outside a run a refusal is only an error; nothing is kept.
+        call("create_commitment", json!({ "title": "Outside", "due": "soon" })).unwrap_err();
+        assert!(file_refusals(&vault).is_empty());
+        assert!(!vault.join("brain/review").exists());
+
+        let run_id = "20261201-000000-abcdef";
+        let run_dir = vault.join(".solomd").join("agent-runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        agent_zone::begin(&vault, run_id, &run_dir);
+
+        // 1. Quoted badly, refused, then quoted as written: filed after all.
+        call("create_commitment", json!({
+            "title": "Send Anna the deck",
+            "source": "Daily/2026-12-01.md",
+            "source_quote": "I will send Anna the deck on Friday"
+        }))
+        .unwrap_err();
+        call("create_commitment", json!({
+            "title": "Send Anna the deck",
+            "source": "Daily/2026-12-01.md",
+            "source_quote": "I'll send Anna the deck by Friday."
+        }))
+        .unwrap();
+        // 2. The same again: a duplicate, which is not worth a review.
+        call("create_commitment", json!({ "title": "send anna the deck" })).unwrap_err();
+        // 3. A promise the note does not contain, never corrected.
+        let err = call("create_commitment", json!({
+            "title": "Answer Ben on the contract",
+            "person": "Ben",
+            "source": "Daily/2026-12-01.md",
+            "source_quote": "I told Ben I would answer by Monday."
+        }))
+        .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        // 4. An opportunity with a score out of range.
+        call("create_opportunity", json!({ "title": "Founder grant", "value": 14 })).unwrap_err();
+
+        let kept = file_refusals(&vault);
+        assert_eq!(
+            kept,
+            vec!["brain/review/answer-ben-on-the-contract.md", "brain/review/founder-grant.md"]
+        );
+        assert!(file_refusals(&vault).is_empty(), "handed over once");
+
+        let raw = std::fs::read_to_string(vault.join(&kept[0])).unwrap();
+        assert!(raw.contains("type: review") && raw.contains("proposed: commitment"), "{raw}");
+        assert!(raw.contains(&format!("origin: \"{run_id}\"")), "{raw}");
+
+        // The agent can see the queue, but has no tool to answer it.
+        let queue = call("list_review_queue", json!({})).unwrap();
+        assert_eq!(queue["count"], 2);
+        assert_eq!(queue["review"][0]["title"], "Answer Ben on the contract");
+        assert!(dispatch(&vault, "resolve_review", &json!({})).is_none());
+        assert!(dispatch(&vault, "brain_review_resolve", &json!({})).is_none());
+
+        // The review notes belong to the run: its journal lists them and
+        // Undo removes them.
+        let written = agent_zone::end(&vault);
+        let journalled: Vec<(&str, &str)> = written.iter().map(|w| (w.tool.as_str(), w.path.as_str())).collect();
+        assert_eq!(
+            journalled,
+            vec![
+                ("create_commitment", "brain/commitments/send-anna-the-deck.md"),
+                ("file_review", "brain/review/answer-ben-on-the-contract.md"),
+                ("file_review", "brain/review/founder-grant.md"),
+            ]
+        );
+
+        // The user's answers, as the app sends them.
+        let out = resolve_review(&vault, &kept[1], "dismiss").unwrap();
+        assert_eq!(out["status"], "dismissed");
+        let out = resolve_review(&vault, &kept[0], "accept").unwrap();
+        assert_eq!(out["created"], "brain/commitments/answer-ben-on-the-contract.md");
+        assert_eq!(out["source_verified"], false);
+        assert_eq!(call("list_review_queue", json!({})).unwrap()["count"], 0);
+        assert_eq!(call("list_review_queue", json!({ "include_resolved": true })).unwrap()["count"], 2);
+        assert!(resolve_review(&vault, "../outside.md", "accept").is_err());
+        assert!(resolve_review(&vault, "Daily/2026-12-01.md", "accept").is_err());
+
+        let _ = std::fs::remove_dir_all(&vault);
+    }
 
     #[test]
     fn tool_lists_agree_everywhere() {

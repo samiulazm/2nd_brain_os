@@ -1093,20 +1093,14 @@ fn reject_refiled(
     let Some(source) = source.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    // The same note can be named as a path, a stem or a wikilink. Compare
-    // the notes they resolve to, and fall back to the text when a source is
-    // not a note in this vault.
-    let key = |s: &str| match find_note(workspace, s) {
-        Some(path) => rel_of(workspace, &path),
-        None => norm(&as_link(s)),
-    };
+    // The same note can be named as a path, a stem or a wikilink.
     let wanted_quote = squash(&quote);
-    let wanted_source = key(source);
+    let wanted_source = source_key(workspace, source);
     for o in load_objects(workspace, Some(kind)) {
         let same_quote =
             fm_str(&o.frontmatter, "source_quote").is_some_and(|q| squash(&q) == wanted_quote);
         if same_quote
-            && fm_str(&o.frontmatter, "source").is_some_and(|s| key(&s) == wanted_source)
+            && fm_str(&o.frontmatter, "source").is_some_and(|s| source_key(workspace, &s) == wanted_source)
         {
             return Err(format!(
                 "already recorded from this sentence: {} (status: {})",
@@ -1143,6 +1137,12 @@ pub struct NewCommitment<'a> {
 }
 
 pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<Created, String> {
+    create_commitment_inner(workspace, c, false)
+}
+
+/// `trusted` is set only when the user accepts a review item: the quote is
+/// then recorded as unverified instead of refusing the item.
+fn create_commitment_inner(workspace: &Path, c: &NewCommitment, trusted: bool) -> Result<Created, String> {
     let title = c.title.trim();
     if title.is_empty() {
         return Err("title must not be empty".into());
@@ -1155,7 +1155,10 @@ pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<Created,
     let today = today_days();
     reject_duplicate(workspace, "commitment", title, today)?;
     reject_refiled(workspace, "commitment", c.source, c.source_quote)?;
-    let source_verified = check_quote(workspace, c.source, c.source_quote)?;
+    let source_verified = match check_quote(workspace, c.source, c.source_quote) {
+        Err(_) if trusted => Some(false),
+        checked => checked?,
+    };
     let quote = c.source_quote.map(clean_quote).filter(|q| !q.is_empty());
 
     let status = if c.waiting { "waiting" } else { "open" };
@@ -1211,6 +1214,10 @@ pub struct NewOpportunity<'a> {
 }
 
 pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Created, String> {
+    create_opportunity_inner(workspace, o, false)
+}
+
+fn create_opportunity_inner(workspace: &Path, o: &NewOpportunity, trusted: bool) -> Result<Created, String> {
     let title = o.title.trim();
     if title.is_empty() {
         return Err("title must not be empty".into());
@@ -1230,7 +1237,10 @@ pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Create
     let today = today_days();
     reject_duplicate(workspace, "opportunity", title, today)?;
     reject_refiled(workspace, "opportunity", o.source, o.source_quote)?;
-    let source_verified = check_quote(workspace, o.source, o.source_quote)?;
+    let source_verified = match check_quote(workspace, o.source, o.source_quote) {
+        Err(_) if trusted => Some(false),
+        checked => checked?,
+    };
     let quote = o.source_quote.map(clean_quote).filter(|q| !q.is_empty());
 
     let mut fm = format!(
@@ -1271,6 +1281,336 @@ pub fn create_opportunity(workspace: &Path, o: &NewOpportunity) -> Result<Create
     }
     let path = write_new(workspace, &format!("{BRAIN_DIR}/opportunities"), &slugify(title), &body)?;
     Ok(Created { path, source_verified })
+}
+
+// ---------------------------------------------------------------------------
+// Review queue
+// ---------------------------------------------------------------------------
+//
+// An agent proposes a commitment or an opportunity and a check refuses it:
+// the quoted sentence is not in the source note, the date cannot be read, a
+// score is out of range. Refusing is right, because nothing unverified
+// should enter memory by itself. Forgetting it is not: the promise may be
+// real and only badly quoted. So what was refused, and was not filed some
+// other way by the end of the run, is kept as a review item under
+// `brain/review/`. It is a plain note (`type: review`), not a memory
+// object: it never shows up as an open loop or in a ranking.
+//
+// Only a person resolves a review item. Accepting files it without the
+// check that failed; there is deliberately no agent tool for that, since an
+// agent that could accept its own refused proposals would have no checks.
+
+/// Where review items live.
+pub const REVIEW_DIR: &str = "brain/review";
+
+/// Is a refused create call worth a person's look? Not when the item is
+/// simply recorded already, and not when there is no title to show.
+pub fn refusal_is_reviewable(err: &str) -> bool {
+    !(err.starts_with("already recorded")
+        || err.starts_with("title must not be empty")
+        || err.starts_with("title: required"))
+}
+
+pub struct NewReview<'a> {
+    /// What the agent tried to file: `commitment` or `opportunity`.
+    pub proposed: &'a str,
+    /// Why it was refused, in the words the tool used.
+    pub reason: &'a str,
+    /// The arguments of the refused call, as the agent gave them.
+    pub args: &'a Value,
+    /// Id of the agent run that proposed it.
+    pub origin: Option<&'a str>,
+}
+
+const REVIEW_TEXT_KEYS: &[&str] = &["due", "deadline", "person", "goal", "why", "next_action", "notes"];
+const REVIEW_NUM_KEYS: &[&str] = &["value", "effort", "confidence"];
+
+fn arg_text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn arg_num(args: &Value, key: &str) -> Option<f64> {
+    match args.get(key)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// The note a source names, as a comparable key. A path, a stem and a
+/// wikilink to the same note give the same key.
+fn source_key(workspace: &Path, source: &str) -> String {
+    match find_note(workspace, source) {
+        Some(path) => rel_of(workspace, &path),
+        None => norm(&as_link(source)),
+    }
+}
+
+/// Every review note, with its parsed front matter. Sorted by path.
+fn load_reviews(workspace: &Path) -> Vec<(PathBuf, Value)> {
+    let Ok(dir) = std::fs::read_dir(workspace.join(REVIEW_DIR)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(PathBuf, Value)> = dir
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
+        .filter_map(|path| {
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let (fm_raw, _) = workspace::split_front_matter(&raw);
+            let fm: Value = serde_yaml::from_str(&fm_raw?).ok()?;
+            (fm_str(&fm, "type").as_deref() == Some("review")).then_some((path, fm))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Keep a refused proposal for a person to look at.
+///
+/// Returns the new note's path, or `None` when there is nothing to keep:
+/// the item was filed after all (the agent corrected its call and tried
+/// again), it is already waiting for review, or the user already answered
+/// the same proposal from the same note. A dismissed item stays on disk for
+/// exactly that reason: it is the record that stops the question coming
+/// back every time the note changes.
+pub fn file_review(workspace: &Path, r: &NewReview) -> Result<Option<String>, String> {
+    if !matches!(r.proposed, "commitment" | "opportunity") {
+        return Err(format!("a {:?} cannot be reviewed", r.proposed));
+    }
+    let Some(title) = arg_text(r.args, "title") else {
+        return Ok(None);
+    };
+    let source = arg_text(r.args, "source");
+    let quote = arg_text(r.args, "source_quote")
+        .map(clean_quote)
+        .filter(|q| !q.is_empty());
+
+    let wanted = norm(title);
+    if load_objects(workspace, Some(r.proposed))
+        .iter()
+        .any(|o| norm(&o.title) == wanted)
+        || reject_refiled(workspace, r.proposed, source, quote.as_deref()).is_err()
+    {
+        return Ok(None);
+    }
+    for (_, fm) in load_reviews(workspace) {
+        if fm_str(&fm, "proposed").as_deref() != Some(r.proposed) {
+            continue;
+        }
+        let same_source = match (source, fm_str(&fm, "source")) {
+            (Some(a), Some(b)) => source_key(workspace, a) == source_key(workspace, &b),
+            (None, None) => true,
+            _ => false,
+        };
+        let same_title = fm_str(&fm, "title").is_some_and(|t| norm(&t) == wanted);
+        let same_quote = quote.as_ref().is_some_and(|q| {
+            fm_str(&fm, "source_quote").is_some_and(|x| squash(&x) == squash(q))
+        });
+        if same_source && (same_title || same_quote) {
+            return Ok(None);
+        }
+    }
+
+    let mut fm = format!(
+        "---\ntype: review\ntitle: {}\nstatus: pending\nproposed: {}\nreason: {}\ncreated: {}\n",
+        yaml_str(title),
+        r.proposed,
+        yaml_str(r.reason.trim()),
+        format_date(today_days())
+    );
+    if let Some(s) = source {
+        fm.push_str(&format!("source: {}\n", yaml_str(&as_link(s))));
+    }
+    if let Some(q) = &quote {
+        fm.push_str(&format!("source_quote: {}\n", yaml_str(q)));
+    }
+    for key in REVIEW_TEXT_KEYS {
+        if let Some(v) = arg_text(r.args, key) {
+            fm.push_str(&format!("{key}: {}\n", yaml_str(v)));
+        }
+    }
+    for key in REVIEW_NUM_KEYS {
+        if let Some(n) = arg_num(r.args, key) {
+            fm.push_str(&format!("{key}: {n}\n"));
+        }
+    }
+    if truthy(r.args.get("waiting")) {
+        fm.push_str("waiting: true\n");
+    }
+    push_origin(&mut fm, r.origin);
+    fm.push_str("---\n\n");
+
+    let mut body = format!("{fm}# {title}\n");
+    if let Some(q) = &quote {
+        body.push_str(&format!("\n> {q}\n"));
+    }
+    body.push_str(&format!(
+        "\nProposed as a new {}, but not filed: {}\n",
+        r.proposed,
+        r.reason.trim()
+    ));
+    write_new(workspace, REVIEW_DIR, &slugify(title), &body).map(Some)
+}
+
+/// The review items, oldest path first. Pending ones only, unless
+/// `include_resolved` is set.
+pub fn review_queue(workspace: &Path, include_resolved: bool) -> Vec<Value> {
+    load_reviews(workspace)
+        .into_iter()
+        .filter_map(|(path, fm)| {
+            let status = fm_str(&fm, "status")
+                .unwrap_or_else(|| "pending".into())
+                .to_lowercase();
+            if !include_resolved && status != "pending" {
+                return None;
+            }
+            let mut item = serde_json::Map::new();
+            item.insert("path".into(), rel_of(workspace, &path).into());
+            item.insert("status".into(), status.into());
+            for key in ["title", "proposed", "reason", "created", "source", "source_quote", "origin", "accepted_as"]
+                .iter()
+                .chain(REVIEW_TEXT_KEYS)
+            {
+                if let Some(v) = fm_str(&fm, key) {
+                    item.insert((*key).into(), v.into());
+                }
+            }
+            for key in REVIEW_NUM_KEYS {
+                if let Some(n) = fm_num(&fm, key) {
+                    item.insert((*key).into(), n.into());
+                }
+            }
+            if truthy(fm.get("waiting")) {
+                item.insert("waiting".into(), true.into());
+            }
+            Some(Value::Object(item))
+        })
+        .collect()
+}
+
+/// Rewrite front-matter keys of a note in place, leaving the rest as it is.
+fn update_fm(path: &Path, raw: &str, changes: &[(&str, Option<&str>)]) -> Result<(), String> {
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let (fm, body) = workspace::split_front_matter(raw);
+    let mut fm = fm
+        .ok_or_else(|| "note has no front matter".to_string())?
+        .replace("\r\n", "\n");
+    for (key, value) in changes {
+        fm = set_fm_key(&fm, key, *value);
+    }
+    let rebuilt = format!("---\n{}\n---\n", fm.trim_end()).replace('\n', newline) + body;
+    std::fs::write(path, rebuilt).map_err(|e| e.to_string())
+}
+
+/// The user's answer to a review item: `accept` or `dismiss`.
+///
+/// Accepting files the item for real. The check that refused it is not
+/// applied again, because the user has now looked at it; a quote that still
+/// cannot be found is recorded as unverified, and a date or score that
+/// cannot be used is left out. The duplicate checks still apply. Either
+/// answer keeps the review note, marked with what was decided.
+pub fn resolve_review(workspace: &Path, path: &Path, decision: &str) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let (fm_raw, _) = workspace::split_front_matter(&raw);
+    let fm: Value = fm_raw
+        .and_then(|f| serde_yaml::from_str(&f).ok())
+        .ok_or_else(|| "not a review item".to_string())?;
+    if fm_str(&fm, "type").as_deref() != Some("review") {
+        return Err("not a review item (front matter needs `type: review`)".into());
+    }
+    let status = fm_str(&fm, "status")
+        .unwrap_or_else(|| "pending".into())
+        .to_lowercase();
+    if status != "pending" {
+        return Err(format!("this item was already {status}"));
+    }
+    let rel = rel_of(workspace, path);
+    let today = format_date(today_days());
+
+    match decision.trim().to_lowercase().as_str() {
+        "dismiss" => {
+            update_fm(path, &raw, &[("status", Some("dismissed")), ("updated", Some(&today))])?;
+            Ok(serde_json::json!({ "ok": true, "path": rel, "status": "dismissed" }))
+        }
+        "accept" => {
+            let title = fm_str(&fm, "title").ok_or_else(|| "review item has no title".to_string())?;
+            let get = |key: &str| fm_str(&fm, key);
+            let date = |key: &str| get(key).filter(|d| parse_date(d).is_some());
+            let score = |key: &str| fm_num(&fm, key).filter(|n| (1.0..=10.0).contains(n));
+            let (person, goal, source, quote) = (get("person"), get("goal"), get("source"), get("source_quote"));
+            let created = match get("proposed").as_deref() {
+                Some("commitment") => {
+                    let (due, notes) = (date("due"), get("notes"));
+                    create_commitment_inner(
+                        workspace,
+                        &NewCommitment {
+                            title: &title,
+                            due: due.as_deref(),
+                            person: person.as_deref(),
+                            goal: goal.as_deref(),
+                            source: source.as_deref(),
+                            source_quote: quote.as_deref(),
+                            notes: notes.as_deref(),
+                            confidence: fm_num(&fm, "confidence"),
+                            waiting: truthy(fm.get("waiting")),
+                            origin: None,
+                        },
+                        true,
+                    )?
+                }
+                Some("opportunity") => {
+                    let (deadline, why, next_action) = (date("deadline"), get("why"), get("next_action"));
+                    create_opportunity_inner(
+                        workspace,
+                        &NewOpportunity {
+                            title: &title,
+                            deadline: deadline.as_deref(),
+                            value: score("value"),
+                            effort: score("effort"),
+                            goal: goal.as_deref(),
+                            why: why.as_deref(),
+                            next_action: next_action.as_deref(),
+                            source: source.as_deref(),
+                            source_quote: quote.as_deref(),
+                            confidence: fm_num(&fm, "confidence"),
+                            origin: None,
+                        },
+                        true,
+                    )?
+                }
+                other => return Err(format!("review item proposes {other:?}, which cannot be filed")),
+            };
+            update_fm(
+                path,
+                &raw,
+                &[
+                    ("status", Some("accepted")),
+                    ("accepted_as", Some(&yaml_str(&created.path))),
+                    ("updated", Some(&today)),
+                ],
+            )?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": rel,
+                "status": "accepted",
+                "created": created.path,
+                "source_verified": created.source_verified,
+            }))
+        }
+        other => Err(format!("decision must be accept or dismiss, got {other:?}")),
+    }
 }
 
 /// Statuses each kind accepts in `set_status`.
@@ -1765,6 +2105,179 @@ mod tests {
         set_status(&v, &v.join(&made.path), "dismissed", None).unwrap();
         let err = create_opportunity(&v, &opp("Grant for founders")).unwrap_err();
         assert!(err.contains(&made.path) && err.contains("dismissed"), "{err}");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn only_refusals_worth_a_look_are_reviewable() {
+        let v = vault("reviewable");
+        put(&v, "Daily/2026-12-01.md", "I'll send Anna the deck by Friday.\n");
+        create_commitment(&v, &promise("Send deck")).unwrap();
+
+        // Already there: nothing to review.
+        let dup = create_commitment(&v, &promise("send deck")).unwrap_err();
+        assert!(!refusal_is_reviewable(&dup), "{dup}");
+        let empty = create_commitment(&v, &promise("  ")).unwrap_err();
+        assert!(!refusal_is_reviewable(&empty), "{empty}");
+        assert!(!refusal_is_reviewable("title: required"));
+
+        // A promise that may be real but failed a check.
+        let invented = create_commitment(&v, &NewCommitment {
+            source: Some("Daily/2026-12-01.md"),
+            source_quote: Some("I will wire Anna ten thousand dollars"),
+            ..promise("Wire the money")
+        })
+        .unwrap_err();
+        assert!(refusal_is_reviewable(&invented), "{invented}");
+        let bad_date = create_commitment(&v, &NewCommitment { due: Some("next Friday"), ..promise("Call Ben") })
+            .unwrap_err();
+        assert!(refusal_is_reviewable(&bad_date), "{bad_date}");
+        assert!(refusal_is_reviewable("due must be YYYY-MM-DD, got \"soon\""));
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_refused_proposal_waits_for_review_and_is_asked_once() {
+        let v = vault("review");
+        put(&v, "Daily/2026-12-01.md", "Spoke to Anna. She wants the deck before the board meets.\n");
+        let args = serde_json::json!({
+            "title": "Send Anna the deck",
+            "due": "before the board meets",
+            "person": "Anna",
+            "source": "Daily/2026-12-01.md",
+            "source_quote": "I promised Anna the deck before the board meets.",
+            "confidence": 0.6,
+            "waiting": false,
+        });
+        let review = NewReview {
+            proposed: "commitment",
+            reason: "the quoted sentence was not found in Daily/2026-12-01.md.",
+            args: &args,
+            origin: Some("20261201-073000-abc123"),
+        };
+        let path = file_review(&v, &review).unwrap().expect("kept for review");
+        assert_eq!(path, "brain/review/send-anna-the-deck.md");
+
+        let raw = std::fs::read_to_string(v.join(&path)).unwrap();
+        let (fm, body) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["type"], "review");
+        assert_eq!(fm["status"], "pending");
+        assert_eq!(fm["proposed"], "commitment");
+        assert_eq!(fm["source"], "[[Daily/2026-12-01]]");
+        assert_eq!(fm["due"], "before the board meets");
+        assert_eq!(fm["origin"], "20261201-073000-abc123");
+        assert_eq!(fm["confirmed"], false);
+        assert!(body.contains("not filed: the quoted sentence was not found"), "{body}");
+
+        // It is not a memory object: no open loop, nothing ranked.
+        assert!(open_loops(&v, today(), &LoopFilter { due_before: None, person: None, goal: None, include_tasks: false }).is_empty());
+
+        // The same proposal again, even worded differently, is not queued twice.
+        assert_eq!(file_review(&v, &review).unwrap(), None);
+        let reworded = serde_json::json!({
+            "title": "Deck for Anna",
+            "source": "[[2026-12-01]]",
+            "source_quote": "i promised Anna the deck  before the board meets.",
+        });
+        assert_eq!(
+            file_review(&v, &NewReview { args: &reworded, ..NewReview { proposed: "commitment", reason: "x", args: &args, origin: None } }).unwrap(),
+            None
+        );
+
+        let queue = review_queue(&v, false);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["path"], "brain/review/send-anna-the-deck.md");
+        assert_eq!(queue[0]["title"], "Send Anna the deck");
+        assert_eq!(queue[0]["confidence"], 0.6);
+
+        // Dismissed: gone from the queue, and the question does not come back.
+        let out = resolve_review(&v, &v.join(&path), "dismiss").unwrap();
+        assert_eq!(out["status"], "dismissed");
+        assert!(review_queue(&v, false).is_empty());
+        assert_eq!(review_queue(&v, true).len(), 1);
+        assert_eq!(file_review(&v, &review).unwrap(), None);
+        assert!(resolve_review(&v, &v.join(&path), "accept").unwrap_err().contains("already dismissed"));
+
+        // Nothing to keep when there is no title, and other kinds are refused.
+        assert_eq!(file_review(&v, &NewReview { args: &serde_json::json!({}), ..NewReview { proposed: "commitment", reason: "x", args: &args, origin: None } }).unwrap(), None);
+        assert!(file_review(&v, &NewReview { proposed: "goal", reason: "x", args: &args, origin: None }).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_proposal_that_was_filed_after_all_is_not_queued() {
+        let v = vault("review-retry");
+        put(&v, "Daily/2026-12-01.md", "I'll send Anna the deck by Friday.\n");
+        // The agent quoted badly, was refused, then quoted the sentence as written.
+        let first_try = serde_json::json!({
+            "title": "Send Anna the deck",
+            "source": "Daily/2026-12-01.md",
+            "source_quote": "I will send Anna the deck on Friday",
+        });
+        create_commitment(&v, &NewCommitment {
+            source: Some("Daily/2026-12-01.md"),
+            source_quote: Some("I'll send Anna the deck by Friday."),
+            ..promise("Send Anna the deck")
+        })
+        .unwrap();
+        let review = NewReview { proposed: "commitment", reason: "not found", args: &first_try, origin: None };
+        assert_eq!(file_review(&v, &review).unwrap(), None);
+        assert!(!v.join("brain/review").exists() || review_queue(&v, true).is_empty());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn accepting_a_review_item_files_it_as_the_users_own() {
+        let v = vault("review-accept");
+        put(&v, "Daily/2026-12-01.md", "Anna asked about the deck.\n");
+        let args = serde_json::json!({
+            "title": "Send Anna the deck",
+            "due": "next Friday",
+            "person": "Anna",
+            "source": "Daily/2026-12-01.md",
+            "source_quote": "I will send Anna the deck next Friday.",
+        });
+        let path = file_review(&v, &NewReview { proposed: "commitment", reason: "the quoted sentence was not found", args: &args, origin: Some("run-1") })
+            .unwrap()
+            .unwrap();
+
+        let out = resolve_review(&v, &v.join(&path), "accept").unwrap();
+        assert_eq!(out["status"], "accepted");
+        assert_eq!(out["created"], "brain/commitments/send-anna-the-deck.md");
+        // The quote still is not in the note, and the record says so.
+        assert_eq!(out["source_verified"], false);
+
+        let raw = std::fs::read_to_string(v.join("brain/commitments/send-anna-the-deck.md")).unwrap();
+        let (fm, _) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["status"], "open");
+        assert_eq!(fm["person"], "[[Anna]]");
+        assert!(fm.get("due").is_none(), "a date that cannot be read is left out");
+        assert!(fm.get("origin").is_none() && fm.get("confirmed").is_none(), "the user filed it");
+        assert_eq!(open_loops(&v, today(), &LoopFilter { due_before: None, person: None, goal: None, include_tasks: false }).len(), 1);
+
+        let review_raw = std::fs::read_to_string(v.join(&path)).unwrap();
+        assert!(review_raw.contains("status: accepted"), "{review_raw}");
+        assert!(review_raw.contains("accepted_as: \"brain/commitments/send-anna-the-deck.md\""), "{review_raw}");
+        assert!(resolve_review(&v, &v.join(&path), "dismiss").unwrap_err().contains("already accepted"));
+
+        // An opportunity, with a score out of range dropped on accept.
+        let opp = serde_json::json!({ "title": "Founder grant", "deadline": "2026-12-15", "value": 14, "effort": 3, "why": "Funds the beta" });
+        let opp_path = file_review(&v, &NewReview { proposed: "opportunity", reason: "value must be between 1 and 10, got 14", args: &opp, origin: None })
+            .unwrap()
+            .unwrap();
+        let out = resolve_review(&v, &v.join(&opp_path), "accept").unwrap();
+        let raw = std::fs::read_to_string(v.join(out["created"].as_str().unwrap())).unwrap();
+        let (fm, _) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["deadline"], "2026-12-15");
+        assert_eq!(fm["effort"], 3.0);
+        assert!(fm.get("value").is_none());
+
+        // Only review notes can be resolved, and only with a known answer.
+        assert!(resolve_review(&v, &v.join("Daily/2026-12-01.md"), "accept").is_err());
+        assert!(resolve_review(&v, &v.join("brain/commitments/send-anna-the-deck.md"), "dismiss").unwrap_err().contains("not a review item"));
         let _ = std::fs::remove_dir_all(&v);
     }
 

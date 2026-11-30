@@ -110,6 +110,8 @@ Read tools are always available; write tools require `allow-write: true`.
 | `autogit_log`     | Recent AutoGit commits that touched a file                       |
 | `autogit_diff`    | Unified diff of a commit on a file                               |
 | `read_agent_trace`| Read another run's `trace.jsonl` — opens the door to self-correcting recipes |
+| `list_open_loops`, `list_opportunities`, `get_goal_context`, `build_context_pack` | Read the memory layer: open commitments, ranked opportunities, a goal with what serves it, a cited briefing on a topic |
+| `list_review_queue` | Proposals a check refused that wait for the user's decision (see "Review queue" below) |
 
 ### Write (requires `allow-write: true`)
 
@@ -146,6 +148,20 @@ branch and needs neither Git nor a clean working tree. Its writes go straight in
 only inside `brain/` and `inbox/`; a write anywhere else is refused. Every write is recorded in
 the run folder, and **Undo** on the run in Settings → Recipes takes them back. There is no
 Accept or Reject step. `on-change` recipes must use this mode.
+
+### Review queue
+
+`create_commitment` and `create_opportunity` refuse a proposal that fails a check: the quoted
+sentence is not in the source note, a date cannot be read, a score is out of range. The model is
+told why and may correct its call. Whatever a zone run proposed, had refused, and did not file some
+other way by the end of the run is kept as a note under `brain/review/` (`type: review`,
+`status: pending`) with the reason. A review item is not a commitment: it appears in no brief and
+no list of open loops.
+
+Only the user answers a review item. Accepting files it as their own, with the quote marked
+unverified; dismissing keeps the note as the record, so the same question is not asked again when
+the source note changes. Agents can read the queue with `list_review_queue` but have no tool to
+answer it.
 
 The `write-cap` is enforced *before* dispatch, so a model that asks to write 100 files when the cap
 is 5 will get refusals starting at the 6th call, with no half-applied state.

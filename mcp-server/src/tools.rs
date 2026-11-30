@@ -274,6 +274,16 @@ pub struct ListOpenLoopsArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ListReviewQueueArgs {
+    /// Also list items the user already accepted or dismissed. Default false.
+    #[serde(default)]
+    pub include_resolved: Option<bool>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ListOpportunitiesArgs {
     /// Drop opportunities scoring below this.
     #[serde(default)]
@@ -894,6 +904,28 @@ impl SoloMdServer {
                 "count": loops.len(),
                 "overdue": overdue,
                 "open_loops": loops,
+            }))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Proposals an agent made that a check refused, waiting for the user.
+    #[tool(
+        name = "list_review_queue",
+        description = "List what an agent proposed that a check refused and that is waiting for the user's decision (notes under `brain/review/`, front matter `type: review`): for example a commitment whose quoted sentence was not found in its source note, or one with a date that could not be read. Each item has its title, what was proposed, the reason it was not filed, and its source. Read-only: only the user can accept or dismiss an item, in the app. Set `include_resolved` to also see the ones already answered."
+    )]
+    pub async fn list_review_queue(
+        &self,
+        args: Parameters<ListReviewQueueArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let items = memory::review_queue(workspace, args.0.include_resolved.unwrap_or(false));
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({
+                "count": items.len(),
+                "review": items,
             }))
             .map_err(|e| McpError::internal_error(e.to_string(), None))?
         ]))
@@ -1525,7 +1557,7 @@ impl ServerHandler for SoloMdServer {
                  create_capture + create_commitment + create_opportunity + set_memory_status. \
                  Memory tools read notes typed in front matter \
                  (type: commitment | opportunity | goal | person): list_open_loops, \
-                 list_opportunities, get_goal_context, build_context_pack. {workspace_blurb}"
+                 list_opportunities, get_goal_context, build_context_pack, list_review_queue. {workspace_blurb}"
             ))
     }
 }

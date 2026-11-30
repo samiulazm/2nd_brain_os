@@ -1323,6 +1323,21 @@ async fn run_recipe_chat_loop(
         .unwrap_or(0);
 
     if zone {
+        // Proposals a check refused, and that were not filed some other way
+        // during the run, are kept for the user to look at. Done before the
+        // journal closes, so they are part of the run and of its Undo.
+        let for_review = super::brain_tools::file_refusals(workspace);
+        if !for_review.is_empty() {
+            let _ = handle.append_step(serde_json::json!({
+                "kind": "note",
+                "text": format!(
+                    "{} refused item(s) kept for review: {}",
+                    for_review.len(),
+                    for_review.join(", ")
+                ),
+                "files": for_review,
+            }));
+        }
         let written = agent_zone::end(workspace);
         let paths: Vec<&str> = written.iter().map(|w| w.path.as_str()).collect();
         let _ = handle.append_step(serde_json::json!({

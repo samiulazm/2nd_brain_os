@@ -62,6 +62,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "list_opportunities",
     "get_goal_context",
     "build_context_pack",
+    "list_review_queue",
     "create_capture",
     "create_commitment",
     "create_opportunity",

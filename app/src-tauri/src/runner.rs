@@ -906,6 +906,7 @@ pub fn run_with(initial_file: Option<String>) {
             agent_tools::agent_tool_read_agent_trace,
             agent_tools::agent_list_runs,
             brain_tools::brain_tool,
+            brain_tools::brain_review_resolve,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,
