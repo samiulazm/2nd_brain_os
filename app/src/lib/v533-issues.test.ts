@@ -165,7 +165,8 @@ describe('v5.3.5 issue fixes (#649-#677)', () => {
     const aiProxy = fs.readFileSync(path.join(root, '../src-tauri/src/ai_proxy.rs'), 'utf8');
     assert.match(aiProxy, /fn with_provider_headers\(/);
     assert.match(aiProxy, /x-opencode-session/);
-    assert.match(aiProxy, /opencode\/1\.0 SoloMD/);
+    // Prodigy Brain: the product name in this header changed with the rebrand.
+    assert.match(aiProxy, /opencode\/1\.0 ProdigyBrain/);
   });
 
   it('#664: WebDAV categorizeFiles defaults to false and sync UI labels it accurately', () => {

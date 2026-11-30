@@ -45,6 +45,9 @@ const BasesView = defineAsyncComponent(() => import('./components/BasesView.vue'
 import { BASES_OPEN_EVENT, BASES_CLOSE_EVENT } from './composables/useBasesView';
 const InboxView = defineAsyncComponent(() => import('./components/InboxView.vue'));
 import { INBOX_OPEN_EVENT, INBOX_CLOSE_EVENT } from './composables/useInboxView';
+import { HOME_OPEN_EVENT, HOME_CLOSE_EVENT } from './composables/useHomeView';
+import { homeOnLaunch, worthOpening, type Brief } from './lib/home';
+import HomeView from './components/HomeView.vue';
 // v4.6.1 F2 — Type lens (center-pane filtered view of one type's members).
 const TypeLensView = defineAsyncComponent(() => import('./components/TypeLensView.vue'));
 import { TYPE_LENS_OPEN_EVENT, TYPE_LENS_CLOSE_EVENT } from './composables/useTypeLens';
@@ -1014,6 +1017,24 @@ watchEffect(() => {
   invoke('recipes_list', { workspace: folder }).catch(() => {});
 });
 
+// Prodigy Brain: open Home once per launch, when a vault is open and the
+// brief or the review queue has something to say. A vault with no memory
+// notes starts in the editor as before, and the user can switch this off
+// on the Home screen itself.
+let homeLaunchChecked = false;
+watchEffect(() => {
+  const folder = workspace.currentFolder;
+  if (homeLaunchChecked || !folder || isMobile()) return;
+  if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
+  homeLaunchChecked = true;
+  if (!homeOnLaunch((k) => localStorage.getItem(k))) return;
+  invoke<Brief>('brain_tool', { workspace: folder, tool: 'get_daily_brief', args: {} })
+    .then((brief) => {
+      if (worthOpening(brief)) homeOpen.value = true;
+    })
+    .catch(() => {});
+});
+
 // Quick capture's hotkey is an OS-level registration owned by Rust, but the
 // setting that decides it lives in the frontend — so push it on start and on
 // every change. Passing null unregisters, which is what "off" has to mean for
@@ -1951,6 +1972,17 @@ function onOpenBases() { basesOpen.value = true; viewOpen.value = false; typeLen
 function onCloseBases() { basesOpen.value = false; }
 function onOpenInbox() { inboxViewOpen.value = true; typeLensOpen.value = false; }
 function onCloseInbox() { inboxViewOpen.value = false; }
+// Prodigy Brain — Home ("Today"). It sits last among the center-pane
+// overlays, so opening another one from Home covers it and closing that
+// one comes back to Home. Opening Home itself clears the others.
+function onOpenHome() {
+  homeOpen.value = true;
+  basesOpen.value = false;
+  inboxViewOpen.value = false;
+  typeLensOpen.value = false;
+  viewOpen.value = false;
+}
+function onCloseHome() { homeOpen.value = false; }
 // v4.6.1 F2 — type lens content swap. Mutually exclusive with the other
 // center-pane overlays (mirrors basesOpen / inboxViewOpen). The open event
 // carries which type to focus; we pass it down as a prop so the view is
@@ -2042,6 +2074,7 @@ function onLeaveCenterOverlay() {
   if (basesOpen.value) basesOpen.value = false;
   if (typeLensOpen.value) typeLensOpen.value = false;
   if (viewOpen.value) viewOpen.value = false;
+  if (homeOpen.value) homeOpen.value = false;
 }
 
 window.addEventListener('solomd:wiki-open', onWikiOpen as EventListener);
@@ -2051,6 +2084,8 @@ window.addEventListener(BASES_OPEN_EVENT, onOpenBases as EventListener);
 window.addEventListener(BASES_CLOSE_EVENT, onCloseBases as EventListener);
 window.addEventListener(INBOX_OPEN_EVENT, onOpenInbox as EventListener);
 window.addEventListener(INBOX_CLOSE_EVENT, onCloseInbox as EventListener);
+window.addEventListener(HOME_OPEN_EVENT, onOpenHome as EventListener);
+window.addEventListener(HOME_CLOSE_EVENT, onCloseHome as EventListener);
 window.addEventListener(TYPE_LENS_OPEN_EVENT, onOpenTypeLens as EventListener);
 window.addEventListener(TYPE_LENS_CLOSE_EVENT, onCloseTypeLens as EventListener);
 window.addEventListener(VIEW_OPEN_EVENT, onOpenView as EventListener);
@@ -2085,6 +2120,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('solomd:leave-center-overlay', onLeaveCenterOverlay);
   window.removeEventListener(INBOX_OPEN_EVENT, onOpenInbox as EventListener);
   window.removeEventListener(INBOX_CLOSE_EVENT, onCloseInbox as EventListener);
+  window.removeEventListener(HOME_OPEN_EVENT, onOpenHome as EventListener);
+  window.removeEventListener(HOME_CLOSE_EVENT, onCloseHome as EventListener);
   window.removeEventListener(TYPE_LENS_OPEN_EVENT, onOpenTypeLens as EventListener);
   window.removeEventListener(TYPE_LENS_CLOSE_EVENT, onCloseTypeLens as EventListener);
   window.removeEventListener(VIEW_OPEN_EVENT, onOpenView as EventListener);
@@ -2629,6 +2666,8 @@ function onSidebarResize(side: 'left' | 'right', ev: MouseEvent) {
 }
 const basesOpen = ref(false);
 const inboxViewOpen = ref(false);
+// Prodigy Brain — the Home ("Today") screen.
+const homeOpen = ref(false);
 // v4.6.1 F2 — type lens (full-pane filtered list of one type's members).
 const typeLensOpen = ref(false);
 const typeLensName = ref('');
@@ -2651,6 +2690,14 @@ const viewOpen = ref(false);
  * though it is not Android-specific.
  */
 const savedViewsStore = useSavedViewsStore();
+// Prodigy Brain: point the views store at the vault as soon as it opens.
+// Only the Views panel used to do that, and only once it was shown, so the
+// starting views (lib/defaultViews.ts) were never installed for someone who
+// had not opened that panel. `setFolder` does nothing when the folder is
+// the one it already has.
+watchEffect(() => {
+  void savedViewsStore.setFolder(workspace.currentFolder).catch(() => {});
+});
 const viewPaneVisible = computed(() => viewOpen.value && !!savedViewsStore.activeView);
 const showFormatBar = computed(
   () =>
@@ -2663,7 +2710,8 @@ const showFormatBar = computed(
     !basesOpen.value &&
     !inboxViewOpen.value &&
     !typeLensOpen.value &&
-    !viewPaneVisible.value,
+    !viewPaneVisible.value &&
+    !homeOpen.value,
 );
 const aiHasKey = ref(false);
 async function refreshAiHasKey() {
@@ -2852,8 +2900,9 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
           <InboxView v-else-if="inboxViewOpen" />
           <TypeLensView v-else-if="typeLensOpen" :type-name="typeLensName" />
           <ViewNoteList v-else-if="viewPaneVisible" />
+          <HomeView v-else-if="homeOpen" />
           <TileRoot v-else :node="tiles.root" @cursor="onCursor" @selection="onSelection" />
-          <StatsPill v-if="!basesOpen && !inboxViewOpen && !typeLensOpen && !viewPaneVisible && settings.showWritingStats" :line="cursorLine" :col="cursorCol" :selection-text="selectionText" />
+          <StatsPill v-if="!basesOpen && !inboxViewOpen && !typeLensOpen && !viewPaneVisible && !homeOpen && settings.showWritingStats" :line="cursorLine" :col="cursorCol" :selection-text="selectionText" />
         </div>
         <aside
           v-if="showRightSidebar && settings.outlineSide !== 'left'"

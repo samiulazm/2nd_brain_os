@@ -16,6 +16,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icons.vue';
+import { HOME_OPEN_EVENT } from '../composables/useHomeView';
 import FileTree from './FileTree.vue';
 import ViewsPanel from './ViewsPanel.vue';
 import SyncStatusPill from './SyncStatusPill.vue';
@@ -93,6 +94,10 @@ function openToday() {
 }
 function openInbox() {
   inboxView.openInbox();
+}
+// Prodigy Brain — Home: today's brief, capture, open loops, review queue.
+function openHome() {
+  window.dispatchEvent(new CustomEvent(HOME_OPEN_EVENT));
 }
 const inboxFiltering = computed(() => inbox.filterMode.value);
 
@@ -357,6 +362,11 @@ onBeforeUnmount(() => {
 
     <div class="sb__scroll">
       <nav v-if="phone" class="sb__cards" :aria-label="t('phone.notes')">
+        <button v-if="hasFolder" class="sb__card" type="button" @click="openHome">
+          <Icon name="home" :size="20" class="sb__card-icon" />
+          <span class="sb__card-label">{{ t('sidebar.home') }}</span>
+          <span class="sb__card-sub">{{ t('home.cardSub') }}</span>
+        </button>
         <button v-if="hasFolder && settings.dailyNotesEnabled" class="sb__card" type="button" @click="openToday">
           <Icon name="today" :size="20" class="sb__card-icon" />
           <span class="sb__card-label">{{ t('sidebar.today') }}</span>
@@ -379,6 +389,10 @@ onBeforeUnmount(() => {
         </button>
       </nav>
       <nav v-else class="sb__nav">
+        <button v-if="hasFolder" class="sb__row" type="button" @click="openHome">
+          <Icon name="home" :size="16" class="sb__row-icon" />
+          <span class="sb__row-label">{{ t('sidebar.home') }}</span>
+        </button>
         <button
           v-if="hasFolder && settings.dailyNotesEnabled"
           class="sb__row"

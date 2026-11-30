@@ -18,6 +18,7 @@
  *      so we never touch bases.ts and never do async work per row.
  */
 import { defineStore } from 'pinia';
+import { DEFAULTS_MARKER, missingDefaults } from '../lib/defaultViews';
 import { invoke } from '@tauri-apps/api/core';
 import { inferColumns, applySort, type ColumnDef, type SortSpec } from '../lib/bases';
 import {
@@ -86,7 +87,43 @@ export const useSavedViewsStore = defineStore('savedViews', {
       this.views = [];
       this.activeSlug = null;
       this.lastError = null;
-      if (folder) await this.loadFromDisk(folder);
+      if (folder) {
+        await this.loadFromDisk(folder);
+        await this.ensureDefaults(folder);
+      }
+    },
+
+    /**
+     * Prodigy Brain: give a vault its four starting views (open commitments,
+     * waiting on others, opportunities, goals), once. A marker file beside
+     * them records that it was done, so a view the user deletes stays
+     * deleted. See lib/defaultViews.ts.
+     */
+    async ensureDefaults(folder: string) {
+      if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
+      const dir = joinPath(folder, VIEWS_DIR);
+      const marker = joinPath(dir, DEFAULTS_MARKER);
+      try {
+        await invoke('read_file', { path: marker });
+        return; // installed before
+      } catch {
+        // No marker: this vault has not had its defaults yet.
+      }
+      try {
+        for (const view of missingDefaults(this.views.map((v) => v.slug))) {
+          if (this.folder !== folder) return; // the user moved on
+          await this.save(view);
+        }
+        await this.ensureDir(folder);
+        await invoke('write_file', {
+          path: marker,
+          content:
+            'Prodigy Brain installed its starting views here once. You can edit or delete any of them; a deleted one will not come back.\n',
+          encoding: 'UTF-8',
+        });
+      } catch (e) {
+        console.warn('[savedViews] could not install the default views', e);
+      }
     },
 
     /** Read every `.solomd/views/*.yml` for the given folder. */

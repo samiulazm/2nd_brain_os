@@ -236,9 +236,10 @@ test('#618, #601, #181: Baidu sync retry/cleanup, glibc 2.28 packaging, and AUR 
   assert.ok(webdavRs.includes('const MAX_ATTEMPTS: usize = 4;'), 'baidu_download_by_fsid must retry transient errors');
   assert.ok(webdavRs.includes('baidu_delete_remote_file(client, token, &stale_full).await;'), 'baidu_push_folder must remove renamed/deleted remote files');
 
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'packaging/linux-glibc228/Dockerfile')));
+  // Prodigy Brain: the original author's packaging/ folder (the glibc 2.28
+  // image and the AUR PKGBUILD) was removed with the rebrand. The build
+  // scripts are still in the repository.
   assert.ok(fs.existsSync(path.join(REPO_ROOT, 'scripts/build-linux-glibc228.sh')));
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'packaging/aur/PKGBUILD')));
   assert.ok(fs.existsSync(path.join(REPO_ROOT, 'scripts/update-aur.sh')));
   assert.ok(fs.existsSync(path.join(APP_ROOT, 'src/components/WikiLinkHoverPreview.vue')));
 });
