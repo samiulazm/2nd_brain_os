@@ -144,6 +144,9 @@ pub struct RecipeSummary {
     pub last_run_status: Option<String>,
     pub last_run_id: Option<String>,
     pub last_run_started_at: Option<i64>,
+    /// When a schedule recipe will next fire (unix seconds), with the cron
+    /// expression read in local time. None for other triggers.
+    pub next_run_at: Option<i64>,
 }
 
 fn summarise(recipe: &Recipe, last: Option<&RunMeta>) -> RecipeSummary {
@@ -166,6 +169,7 @@ fn summarise(recipe: &Recipe, last: Option<&RunMeta>) -> RecipeSummary {
         last_run_status: last.map(|m| m.status.clone()),
         last_run_id: last.map(|m| m.run_id.clone()),
         last_run_started_at: last.map(|m| m.started_at),
+        next_run_at: recipe.next_fire_after(Utc::now()).map(|t| t.timestamp()),
     }
 }
 
@@ -1148,9 +1152,7 @@ async fn run_recipe_chat_loop(
     // ----- 4. Drive the loop -----
     // request_id: we namespace it under `recipe-` so panel listeners
     // ignore our chunk events. Cancellation is wired via Arc<AtomicBool>
-    // (always false today; future cancel command will flip it). Token
-    // counts are deliberately left at 0 — the sister worktree
-    // `v4-fix/tokens` is rebasing in the real per-turn outcome accounting.
+    // (always false today; future cancel command will flip it).
     let request_id = format!("recipe-{run_id}");
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -1191,10 +1193,27 @@ async fn run_recipe_chat_loop(
         other => Err(format!("unknown api_format: {other}")),
     };
 
+    // Record what the run used. The loop returns `(text, tokens_in,
+    // tokens_out)`; until now a recipe run threw the counts away and its
+    // meta.json always said 0 tokens and $0. `RunHandle::finalize` reads
+    // these fields and feeds the (opt-in) cost meter.
+    if let Ok((_, tokens_in, tokens_out)) = &chat_result {
+        let cost = super::pricing::estimate_cost_usd(
+            &canonical_provider,
+            &model,
+            *tokens_in,
+            *tokens_out,
+        );
+        let mut m = meta_arc.lock().unwrap();
+        m.tokens = TokenCounts {
+            input: *tokens_in,
+            output: *tokens_out,
+        };
+        m.cost_usd_estimate = cost;
+    }
+
     // Final assistant text → append to run.md regardless of error so a
-    // partial run is inspectable. Loop returns `(text, tokens_in, tokens_out)`
-    // post-P9; we only need the text here, recipes don't surface per-run
-    // tokens yet (panel chat does via meta.json's tokens block).
+    // partial run is inspectable.
     let chat_result_text: Result<String, String> = match &chat_result {
         Ok((text, _ti, _to)) => Ok(text.clone()),
         Err(e) => Err(e.clone()),
@@ -1504,64 +1523,109 @@ fn commit_on_branch(
 // Cron loop — single tokio task that wakes on the next scheduled run.
 // ---------------------------------------------------------------------------
 
+/// The scheduler. One task, one pass at least every minute.
+///
+/// Each pass:
+///   1. re-reads the vault's recipes from disk, so a recipe installed,
+///      edited or deleted outside the settings screen is picked up without
+///      a restart (and the on-save trigger sees the same fresh list);
+///   2. asks the schedule state which recipes are due — which covers a run
+///      whose time has just come, several recipes due together, and a run
+///      missed while the app was closed (see `recipes::ScheduleState`);
+///   3. runs whatever is due, one after another, in a single background
+///      task. They must not overlap: every run checks out its own Git
+///      branch in the same working tree.
+///
+/// Schedules are read in the machine's local time zone.
 pub fn spawn_cron_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        // True while a batch of scheduled runs is in progress. No new batch
+        // starts until it finishes.
+        let batch_running = Arc::new(AtomicBool::new(false));
+
         loop {
-            // Find the soonest schedule across all active recipes.
-            let (workspace_opt, recipes) = {
+            let workspace = {
                 let state = app.state::<RecipesState>();
                 let ws = state.workspace.lock().unwrap().clone();
-                let r = state.recipes.lock().unwrap().clone();
-                (ws, r)
+                ws
             };
-            let workspace = match workspace_opt {
-                Some(w) => w,
-                None => {
-                    // No workspace yet — sleep and retry. A user setting a
-                    // workspace bumps `recipes_list` which sets this.
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    continue;
-                }
+            let Some(workspace) = workspace else {
+                // No vault yet. The frontend loads recipes as soon as one
+                // opens, so check again shortly: this is what bounds how
+                // long a catch-up run waits after launch.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
             };
-            let now = Utc::now();
-            // Compute the soonest fire across all schedule recipes.
-            let mut soonest: Option<(chrono::DateTime<Utc>, Recipe)> = None;
-            for r in recipes {
-                if r.trigger != TriggerKind::Schedule {
-                    continue;
-                }
-                if let Some(next) = r.next_fire_after(now) {
-                    match &soonest {
-                        None => soonest = Some((next, r)),
-                        Some((cur, _)) if next < *cur => soonest = Some((next, r)),
-                        _ => {}
-                    }
+
+            let (recipes, errors) = recipes::load_recipes(&workspace);
+            {
+                let state = app.state::<RecipesState>();
+                // Only publish if the user has not switched vaults while we
+                // were reading the files.
+                let still_current =
+                    state.workspace.lock().unwrap().as_deref() == Some(workspace.as_path());
+                if still_current {
+                    *state.recipe_errors.lock().unwrap() = errors;
+                    *state.recipes.lock().unwrap() = recipes.clone();
                 }
             }
-            // Bound the sleep so we recheck recipes periodically (a recipe
-            // can be added or removed while we're sleeping).
-            let sleep_ms: i64 = match &soonest {
-                Some((next, _)) => (next.timestamp_millis() - now.timestamp_millis()).max(1000),
-                None => 60_000,
-            };
-            let sleep_ms = sleep_ms.min(60_000) as u64;
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
 
-            let now2 = Utc::now();
-            if let Some((next, recipe)) = soonest {
-                if next <= now2 {
-                    let ws = workspace.clone();
+            let now = Utc::now();
+            if !batch_running.load(std::sync::atomic::Ordering::SeqCst) {
+                let due = recipes::update_schedule_state(&workspace, |s| {
+                    s.take_due(&recipes, now, &chrono::Local)
+                });
+                let batch: Vec<(Recipe, i64)> = due
+                    .into_iter()
+                    .filter_map(|d| {
+                        recipes
+                            .iter()
+                            .find(|r| r.slug == d.slug)
+                            .cloned()
+                            .map(|r| (r, d.scheduled_for))
+                    })
+                    .collect();
+                if !batch.is_empty() {
+                    batch_running.store(true, std::sync::atomic::Ordering::SeqCst);
                     let app = app.clone();
-                    let recipe_cl = recipe.clone();
-                    let ctx = TriggerCtx {
-                        workspace: ws.clone(),
-                        ..Default::default()
-                    };
+                    let ws = workspace.clone();
+                    let flag = Arc::clone(&batch_running);
                     tauri::async_runtime::spawn(async move {
-                        let _ = run_recipe(&app, &ws, &recipe_cl, ctx).await;
+                        for (recipe, scheduled_for) in batch {
+                            let ctx = TriggerCtx {
+                                workspace: ws.clone(),
+                                ..Default::default()
+                            };
+                            // `Ok` means the run happened, whether or not the
+                            // model call inside it succeeded: record it so it
+                            // is not repeated. `Err` means it never started
+                            // (uncommitted changes in the vault, or the same
+                            // recipe already running); the schedule state
+                            // leaves it due and retries after
+                            // `SCHEDULE_RETRY_SECS`.
+                            if run_recipe(&app, &ws, &recipe, ctx).await.is_ok() {
+                                recipes::update_schedule_state(&ws, |s| {
+                                    s.mark_handled(&recipe.slug, scheduled_for);
+                                    ((), true)
+                                });
+                            }
+                        }
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
             }
+
+            // Sleep until the next scheduled instant, but never longer than
+            // a minute, so retries, catch-up and recipe edits are noticed.
+            let next = recipes
+                .iter()
+                .filter_map(|r| r.next_fire_after(now))
+                .min();
+            let sleep_ms = match next {
+                Some(t) => (t.timestamp_millis() - now.timestamp_millis()).clamp(1_000, 60_000),
+                None => 60_000,
+            };
+            tokio::time::sleep(Duration::from_millis(sleep_ms as u64)).await;
         }
     });
 }

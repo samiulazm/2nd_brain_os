@@ -33,6 +33,8 @@ export interface RecipeSummary {
   last_run_status: string | null;
   last_run_id: string | null;
   last_run_started_at: number | null;
+  /** When a schedule recipe next fires (unix seconds, local-time cron). */
+  next_run_at: number | null;
 }
 
 export interface RecipeMeta {

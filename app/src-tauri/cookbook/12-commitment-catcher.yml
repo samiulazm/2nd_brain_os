@@ -1,10 +1,11 @@
 name: Commitment catcher
 trigger: on-save
-match: "{daily,inbox,meetings}/**/*.md"
+match: "{Daily,daily,Inbox,inbox,Meetings,meetings}/**/*.md"
 allow-write: true
 write-cap: 5
+tools: [read_note, search, list_notes, write_note]
 prompt: |
-  The user just saved {{path}}. Today is {{date:YYYY-MM-DD}}.
+  The user just saved {{trigger.path}}. Today is {{date:YYYY-MM-DD}}.
 
   Read the note and find commitments: things the user promised to do, or
   things someone else promised the user. Look for

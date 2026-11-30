@@ -1,14 +1,17 @@
 name: Brain weekly review
 trigger: schedule
+# Schedule is cron in your local time.
 schedule: "0 17 * * SUN"
 allow-write: true
 write-cap: 1
+tools: [list_notes, read_note, search, autogit_log, write_note]
 prompt: |
   Today is {{date:YYYY-MM-DD}}. Write the user's weekly review of their
   second brain.
 
   Gather, for the last 7 days:
-    - Captured: notes under inbox/ and daily/ created or changed this week
+    - Captured: notes under the inbox and daily-notes folders (names may be
+      capitalised, e.g. Daily/) created or changed this week
       (use list_notes and autogit_log).
     - Commitments: every note under brain/commitments/. Sort into made this
       week (created date), closed this week (status done), still open, and

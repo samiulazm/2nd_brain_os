@@ -1,8 +1,10 @@
 name: Daily brief
 trigger: schedule
+# Schedule is cron in your local time.
 schedule: "30 7 * * *"
 allow-write: true
 write-cap: 1
+tools: [list_notes, read_note, search, write_note]
 prompt: |
   Today is {{date:YYYY-MM-DD}}. Write the user's daily brief: the few things
   that matter today, not a dashboard.

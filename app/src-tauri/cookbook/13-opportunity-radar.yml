@@ -1,15 +1,19 @@
 name: Opportunity radar
 trigger: schedule
+# Schedule is cron in your local time.
 schedule: "0 7 * * *"
 allow-write: true
 write-cap: 5
+tools: [list_notes, read_note, search, autogit_log, write_note]
 prompt: |
   Today is {{date:YYYY-MM-DD}}. Look for opportunities the user is at risk
   of losing.
 
   1. Read the user's goals: list_notes under brain/goals/ and read each one.
-  2. Use autogit_log and list_notes to find notes under inbox/, daily/ and
-     meetings/ changed in the last 7 days, and read them.
+  2. Use autogit_log and list_notes to find notes under the inbox, daily-notes
+     and meetings folders changed in the last 7 days, and read them. Folder
+     names may be capitalised (for example Daily/); use the names list_notes
+     returns.
   3. In those notes, look for
        - deadlines (grants, applications, offers, discounts, events),
        - introductions someone offered to make,

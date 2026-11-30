@@ -75,7 +75,7 @@ import { useShortcuts } from './composables/useShortcuts';
 import { useFileWatcher } from './composables/useFileWatcher';
 import { loadCustomTheme } from './lib/custom-theme';
 import { ensureCustomFontLoaded } from './lib/custom-font';
-import { isIOS, isMacOS, isAndroid, isMobile, isWindowsDesktop } from './lib/platform';
+import { isIOS, isMacOS, isAndroid, isMobile, isWindowsDesktop, hasGitBackend } from './lib/platform';
 import { useViewport, useTabletOverlay } from './composables/useViewport';
 import { toNativeSpec } from './lib/app-menu';
 import { themeFamily } from './lib/themes';
@@ -999,6 +999,19 @@ watchEffect(() => {
   // the "I 503 when no folder is open" contract, so they read from
   // independent state but get pushed together.
   invoke('rest_set_workspace', { folder: folder ?? null }).catch(() => {});
+});
+
+// Prodigy Brain: hand the open vault to the recipe scheduler straight away.
+// Recipes used to be loaded only when Settings → Recipes was opened, so in a
+// normal session no scheduled or on-save recipe ever fired. `recipes_list`
+// is the command that loads them; the scheduler then keeps its own copy fresh
+// from disk. Skipped where recipes cannot run: App Store builds, platforms
+// without Git, and Android's virtual folders.
+watchEffect(() => {
+  const folder = workspace.currentFolder;
+  if (!folder || IS_APP_STORE_BUILD || !hasGitBackend()) return;
+  if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
+  invoke('recipes_list', { workspace: folder }).catch(() => {});
 });
 
 // Quick capture's hotkey is an OS-level registration owned by Rust, but the

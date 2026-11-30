@@ -68,6 +68,12 @@ pub fn read_only_tools() -> Vec<String> {
         .collect()
 }
 
+/// Every known tool, read and write. The default for a recipe that sets
+/// `allow-write: true` without listing `tools:`.
+pub fn all_tools() -> Vec<String> {
+    KNOWN_TOOLS.iter().map(|s| s.to_string()).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Recipe schema (C4)
 // ---------------------------------------------------------------------------
@@ -213,17 +219,57 @@ impl Recipe {
         resolve_variables(&self.prompt, ctx)
     }
 
-    /// Compute the next fire time (UTC) for a schedule recipe given a
-    /// reference instant. Returns `None` for non-schedule triggers or
-    /// when the cron expression has no future occurrences (impossible
-    /// for sane crons but the `cron` crate models it as an `Option`).
+    /// Compute the next fire time for a schedule recipe given a reference
+    /// instant. The cron expression is read in the machine's **local**
+    /// time zone: `30 7 * * *` means half past seven where the user is,
+    /// which is what someone writing "daily brief at 07:30" expects. The
+    /// result is returned as UTC so callers can compare instants.
+    /// Returns `None` for non-schedule triggers or when the expression has
+    /// no future occurrences.
     pub fn next_fire_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.next_fire_in(after, &Local)
+    }
+
+    /// [`Recipe::next_fire_after`] with the time zone made explicit, so
+    /// tests do not depend on the machine they run on.
+    pub fn next_fire_in<Tz: TimeZone>(
+        &self,
+        after: DateTime<Utc>,
+        tz: &Tz,
+    ) -> Option<DateTime<Utc>> {
+        let sched = self.cron_schedule()?;
+        sched
+            .after(&after.with_timezone(tz))
+            .next()
+            .map(|d| d.with_timezone(&Utc))
+    }
+
+    /// The most recent scheduled instant at or before `now`, reading the
+    /// cron expression in `tz`. This is what lets the scheduler notice a
+    /// run it missed while the app was closed.
+    pub fn prev_fire_in<Tz: TimeZone>(
+        &self,
+        now: DateTime<Utc>,
+        tz: &Tz,
+    ) -> Option<DateTime<Utc>> {
+        let sched = self.cron_schedule()?;
+        // Start one second ahead and walk backwards: the first instant we
+        // meet that is not in the future is the answer. At most two steps.
+        let start = (now + chrono::Duration::seconds(1)).with_timezone(tz);
+        let mut it = sched.after(&start);
+        loop {
+            let candidate = it.next_back()?.with_timezone(&Utc);
+            if candidate <= now {
+                return Some(candidate);
+            }
+        }
+    }
+
+    fn cron_schedule(&self) -> Option<CronSchedule> {
         if self.trigger != TriggerKind::Schedule {
             return None;
         }
-        let expr = self.schedule.as_deref()?;
-        let sched: CronSchedule = normalize_cron(expr).parse().ok()?;
-        sched.after(&after).next()
+        normalize_cron(self.schedule.as_deref()?).parse().ok()
     }
 }
 
@@ -308,9 +354,12 @@ fn resolve_token(token: &str, ctx: &TriggerCtx, now: DateTime<Utc>) -> Option<St
         return Some(format_date(now, fmt.trim()));
     }
     match token {
-        "trigger.path" => Some(ctx.trigger_path.clone().unwrap_or_default()),
-        "trigger.sha" => Some(ctx.trigger_sha.clone().unwrap_or_default()),
-        "trigger.tag" => Some(ctx.trigger_tag.clone().unwrap_or_default()),
+        // The short forms are accepted because the bundled cookbook and
+        // most hand-written recipes use them; before this they reached the
+        // model as the literal text `{{path}}`.
+        "trigger.path" | "path" => Some(ctx.trigger_path.clone().unwrap_or_default()),
+        "trigger.sha" | "sha" => Some(ctx.trigger_sha.clone().unwrap_or_default()),
+        "trigger.tag" | "tag" => Some(ctx.trigger_tag.clone().unwrap_or_default()),
         "workspace" => Some(ctx.workspace.to_string_lossy().to_string()),
         _ => None,
     }
@@ -468,7 +517,15 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
     }
 
     // Validate tools allow-list against C3.1.
-    let tools = raw.tools.unwrap_or_else(read_only_tools);
+    // A recipe that asks for write access but does not name its tools gets
+    // every tool. It used to get the read-only set, so a recipe written as
+    // "allow-write: true, save the result to X" could never save anything
+    // and gave no error. Naming `tools:` still narrows the list.
+    let tools = match raw.tools {
+        Some(t) => t,
+        None if raw.allow_write => all_tools(),
+        None => read_only_tools(),
+    };
     for t in &tools {
         if !KNOWN_TOOLS.contains(&t.as_str()) {
             return Err(format!(
@@ -617,6 +674,172 @@ pub fn load_recipes(workspace: &Path) -> (Vec<Recipe>, Vec<String>) {
     // Deterministic ordering for the UI list.
     recipes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     (recipes, errors)
+}
+
+// ---------------------------------------------------------------------------
+// Schedule state — which scheduled runs this device has already dealt with
+// ---------------------------------------------------------------------------
+//
+// The scheduler used to keep nothing: it slept until the next cron instant
+// and fired whichever single recipe was soonest. A run scheduled while the
+// app was closed was simply lost, and two recipes due at the same minute
+// meant one of them was skipped.
+//
+// Now each vault has a small JSON file recording, per recipe, the latest
+// scheduled instant that has been handled. On every pass the scheduler asks
+// "is there a scheduled instant newer than the one I handled?" for every
+// schedule recipe. That one question covers the normal case, several
+// recipes due together, and catching up after the app was closed — and it
+// yields exactly one run however many instants were missed.
+//
+// The file lives under `.solomd/`, which sync treats as per-device, so two
+// machines sharing a vault each keep their own record.
+
+/// How long the scheduler waits before trying a recipe again when its run
+/// could not start (for example the vault had uncommitted changes) or is
+/// still in flight.
+pub const SCHEDULE_RETRY_SECS: i64 = 600;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleState {
+    /// Recipe slug → unix seconds of the latest scheduled instant handled.
+    #[serde(default)]
+    pub handled: BTreeMap<String, i64>,
+    /// Recipe slug → unix seconds before which the recipe must not be
+    /// tried again.
+    #[serde(default)]
+    pub retry_after: BTreeMap<String, i64>,
+}
+
+/// One scheduled run that should start now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DueRun {
+    pub slug: String,
+    /// The scheduled instant being honoured (unix seconds). In the past
+    /// when the scheduler is catching up.
+    pub scheduled_for: i64,
+}
+
+impl ScheduleState {
+    /// Decide which schedule recipes should start at `now`, and note that
+    /// they are starting. Returns the runs plus whether the state changed
+    /// (and so needs saving).
+    ///
+    /// A recipe seen for the first time is recorded but not run: installing
+    /// a daily recipe at noon must not fire it for this morning.
+    pub fn take_due<Tz: TimeZone>(
+        &mut self,
+        recipes: &[Recipe],
+        now: DateTime<Utc>,
+        tz: &Tz,
+    ) -> (Vec<DueRun>, bool) {
+        let now_s = now.timestamp();
+        let mut due = Vec::new();
+        let mut changed = false;
+
+        for r in recipes {
+            if r.trigger != TriggerKind::Schedule {
+                continue;
+            }
+            let handled = match self.handled.get(&r.slug) {
+                Some(h) => *h,
+                None => {
+                    self.handled.insert(r.slug.clone(), now_s);
+                    changed = true;
+                    continue;
+                }
+            };
+            let Some(prev) = r.prev_fire_in(now, tz) else {
+                continue;
+            };
+            let prev_s = prev.timestamp();
+            if prev_s <= handled {
+                continue;
+            }
+            if self.retry_after.get(&r.slug).copied().unwrap_or(0) > now_s {
+                continue;
+            }
+            self.retry_after
+                .insert(r.slug.clone(), now_s + SCHEDULE_RETRY_SECS);
+            changed = true;
+            due.push(DueRun {
+                slug: r.slug.clone(),
+                scheduled_for: prev_s,
+            });
+        }
+
+        // Forget recipes that no longer exist, so the file cannot grow
+        // without bound and a recipe that is deleted and later re-installed
+        // starts fresh.
+        let before = self.handled.len() + self.retry_after.len();
+        self.handled
+            .retain(|slug, _| recipes.iter().any(|r| &r.slug == slug));
+        self.retry_after
+            .retain(|slug, _| recipes.iter().any(|r| &r.slug == slug));
+        if self.handled.len() + self.retry_after.len() != before {
+            changed = true;
+        }
+
+        (due, changed)
+    }
+
+    /// Record that the run for `scheduled_for` happened.
+    pub fn mark_handled(&mut self, slug: &str, scheduled_for: i64) {
+        let entry = self.handled.entry(slug.to_string()).or_insert(scheduled_for);
+        if scheduled_for > *entry {
+            *entry = scheduled_for;
+        }
+        self.retry_after.remove(slug);
+    }
+}
+
+pub fn schedule_state_path(workspace: &Path) -> PathBuf {
+    workspace.join(".solomd").join("recipe-schedule.json")
+}
+
+/// Read the schedule state. A missing or unreadable file is an empty state,
+/// which the scheduler treats as "first time seeing every recipe".
+pub fn load_schedule_state(workspace: &Path) -> ScheduleState {
+    fs::read_to_string(schedule_state_path(workspace))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_schedule_state(workspace: &Path, state: &ScheduleState) -> Result<(), String> {
+    let path = schedule_state_path(workspace);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    let json = serde_json::to_string_pretty(state).map_err(|e| format!("serialise: {e}"))?;
+    // Write beside the target and rename, so a crash mid-write cannot leave
+    // a half-written file that would reset every recipe to "first sighting".
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+static SCHEDULE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Read, change and save the schedule state as one step. The scheduler loop
+/// and the tasks that finish runs both touch the file; the lock keeps one
+/// from overwriting the other's change. `f` returns its result plus whether
+/// the state changed.
+pub fn update_schedule_state<R>(
+    workspace: &Path,
+    f: impl FnOnce(&mut ScheduleState) -> (R, bool),
+) -> R {
+    let _guard = SCHEDULE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = load_schedule_state(workspace);
+    let (out, changed) = f(&mut state);
+    if changed {
+        if let Err(e) = save_schedule_state(workspace, &state) {
+            eprintln!("recipes: could not save schedule state: {e}");
+        }
+    }
+    out
 }
 
 /// Persist a recipe to disk under `agents_dir/<slug>.yml`. Creates the
@@ -981,6 +1204,236 @@ prompt: hi
         assert_eq!(recipes.len(), 2, "errs: {errs:?}");
         assert_eq!(recipes[0].name, "A");
         assert_eq!(recipes[1].name, "B");
+    }
+
+    // ----- Prodigy Brain: tool defaults, short variables, local-time
+    // schedules and catch-up ------------------------------------------------
+
+    fn sched(name: &str, expr: &str) -> Recipe {
+        parse_recipe(
+            &format!("name: {name}\ntrigger: schedule\nschedule: \"{expr}\"\nprompt: x\n"),
+            None,
+        )
+        .expect("parse")
+    }
+
+    /// UTC+6, a zone with no daylight saving, so expectations are fixed.
+    fn plus6() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(6 * 3600).unwrap()
+    }
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    }
+
+    #[test]
+    fn allow_write_without_tools_gets_the_write_tools() {
+        let r = parse_recipe(
+            "name: Brief\ntrigger: manual\nallow-write: true\nprompt: save it\n",
+            None,
+        )
+        .expect("parse");
+        assert!(r.tools.contains(&"write_note".to_string()));
+        assert!(r.tools.contains(&"append_to_note".to_string()));
+        assert!(r.tools.contains(&"read_note".to_string()));
+    }
+
+    #[test]
+    fn listing_tools_still_narrows_a_writing_recipe() {
+        let r = parse_recipe(
+            "name: Brief\ntrigger: manual\nallow-write: true\ntools: [read_note, write_note]\nprompt: x\n",
+            None,
+        )
+        .expect("parse");
+        assert_eq!(r.tools, vec!["read_note".to_string(), "write_note".to_string()]);
+        // And a write tool without allow-write is still refused.
+        assert!(parse_recipe(
+            "name: Brief\ntrigger: manual\ntools: [write_note]\nprompt: x\n",
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn short_path_sha_and_tag_variables_resolve() {
+        let ctx = TriggerCtx {
+            workspace: PathBuf::from("/vault"),
+            trigger_path: Some("Daily/2026-12-01.md".into()),
+            trigger_sha: Some("abc123".into()),
+            trigger_tag: Some("idea".into()),
+            now: None,
+        };
+        let out = Recipe::variables_resolve(
+            "saved {{path}} = {{trigger.path}}; {{sha}}; {{tag}}; keep {{example}}",
+            &ctx,
+        );
+        assert_eq!(
+            out,
+            "saved Daily/2026-12-01.md = Daily/2026-12-01.md; abc123; idea; keep {{example}}"
+        );
+    }
+
+    #[test]
+    fn schedule_is_read_in_the_given_time_zone() {
+        let r = sched("Brief", "30 7 * * *");
+        // 07:30 at UTC+6 is 01:30 UTC.
+        assert_eq!(
+            r.next_fire_in(utc(2026, 12, 1, 0, 0), &plus6()),
+            Some(utc(2026, 12, 1, 1, 30))
+        );
+        // Read as UTC, the same expression stays at 07:30 UTC.
+        assert_eq!(
+            r.next_fire_in(utc(2026, 12, 1, 0, 0), &Utc),
+            Some(utc(2026, 12, 1, 7, 30))
+        );
+        // Once today's instant has passed, the next one is tomorrow.
+        assert_eq!(
+            r.next_fire_in(utc(2026, 12, 1, 1, 30), &plus6()),
+            Some(utc(2026, 12, 2, 1, 30))
+        );
+    }
+
+    #[test]
+    fn prev_fire_is_the_latest_instant_not_after_now() {
+        let r = sched("Brief", "30 7 * * *");
+        let tz = plus6();
+        assert_eq!(
+            r.prev_fire_in(utc(2026, 12, 1, 1, 29), &tz),
+            Some(utc(2026, 11, 30, 1, 30))
+        );
+        assert_eq!(
+            r.prev_fire_in(utc(2026, 12, 1, 1, 30), &tz),
+            Some(utc(2026, 12, 1, 1, 30))
+        );
+        assert_eq!(
+            r.prev_fire_in(utc(2026, 12, 1, 5, 0), &tz),
+            Some(utc(2026, 12, 1, 1, 30))
+        );
+        // A fraction of a second before the instant, it has not happened.
+        let just_before = utc(2026, 12, 1, 1, 30) - chrono::Duration::milliseconds(100);
+        assert_eq!(r.prev_fire_in(just_before, &tz), Some(utc(2026, 11, 30, 1, 30)));
+        // Weekly: Sunday 17:00 local, asked on a Wednesday.
+        let weekly = sched("Review", "0 17 * * SUN");
+        assert_eq!(
+            weekly.prev_fire_in(utc(2026, 12, 2, 12, 0), &tz),
+            Some(utc(2026, 11, 29, 11, 0))
+        );
+        // Not a schedule recipe: nothing.
+        let manual = parse_recipe("name: M\ntrigger: manual\nprompt: x\n", None).unwrap();
+        assert_eq!(manual.prev_fire_in(utc(2026, 12, 1, 5, 0), &tz), None);
+    }
+
+    #[test]
+    fn a_new_recipe_waits_for_its_next_instant_then_fires_once() {
+        let tz = plus6();
+        let recipes = vec![sched("Brief", "30 7 * * *")];
+        let mut s = ScheduleState::default();
+
+        // Installed at 09:00 local on 1 Dec: recorded, not run for 07:30.
+        let (due, changed) = s.take_due(&recipes, utc(2026, 12, 1, 3, 0), &tz);
+        assert!(due.is_empty());
+        assert!(changed);
+        // Later the same day: nothing, and nothing to save.
+        let (due, changed) = s.take_due(&recipes, utc(2026, 12, 1, 9, 0), &tz);
+        assert!(due.is_empty());
+        assert!(!changed);
+
+        // Next morning, 20 seconds after 07:30 local: due once.
+        let morning = utc(2026, 12, 2, 1, 30);
+        let (due, _) = s.take_due(&recipes, morning + chrono::Duration::seconds(20), &tz);
+        assert_eq!(
+            due,
+            vec![DueRun { slug: "brief".into(), scheduled_for: morning.timestamp() }]
+        );
+        // A minute later, while that run is in flight: not again.
+        let (due, _) = s.take_due(&recipes, utc(2026, 12, 2, 1, 31), &tz);
+        assert!(due.is_empty());
+        // The run never reported back; after the retry window it is tried again.
+        let (due, _) = s.take_due(&recipes, utc(2026, 12, 2, 1, 41), &tz);
+        assert_eq!(due.len(), 1);
+        // This time it ran. Nothing more until tomorrow.
+        s.mark_handled("brief", due[0].scheduled_for);
+        let (due, _) = s.take_due(&recipes, utc(2026, 12, 2, 12, 0), &tz);
+        assert!(due.is_empty());
+        let (due, _) = s.take_due(&recipes, utc(2026, 12, 3, 1, 30), &tz);
+        assert_eq!(due.len(), 1);
+    }
+
+    #[test]
+    fn a_missed_run_is_caught_up_exactly_once() {
+        let tz = plus6();
+        let recipes = vec![sched("Brief", "30 7 * * *")];
+        let mut s = ScheduleState::default();
+        s.mark_handled("brief", utc(2026, 12, 1, 1, 30).timestamp());
+
+        // The app was closed for four days and opens at 09:00 local on 5 Dec.
+        let (due, changed) = s.take_due(&recipes, utc(2026, 12, 5, 3, 0), &tz);
+        assert!(changed);
+        assert_eq!(
+            due,
+            vec![DueRun {
+                slug: "brief".into(),
+                scheduled_for: utc(2026, 12, 5, 1, 30).timestamp(),
+            }]
+        );
+        s.mark_handled("brief", due[0].scheduled_for);
+        // One run, not four.
+        let (due, _) = s.take_due(&recipes, utc(2026, 12, 5, 3, 1), &tz);
+        assert!(due.is_empty());
+    }
+
+    #[test]
+    fn every_recipe_due_at_the_same_minute_fires() {
+        let tz = plus6();
+        let recipes = vec![
+            sched("Radar", "30 7 * * *"),
+            sched("Brief", "30 7 * * *"),
+            parse_recipe("name: Manual one\ntrigger: manual\nprompt: x\n", None).unwrap(),
+        ];
+        let mut s = ScheduleState::default();
+        s.take_due(&recipes, utc(2026, 12, 1, 3, 0), &tz);
+        let (due, _) = s.take_due(&recipes, utc(2026, 12, 2, 1, 30), &tz);
+        let slugs: Vec<&str> = due.iter().map(|d| d.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["radar", "brief"]);
+    }
+
+    #[test]
+    fn deleted_recipes_are_forgotten() {
+        let tz = plus6();
+        let mut s = ScheduleState::default();
+        s.take_due(&[sched("Brief", "30 7 * * *")], utc(2026, 12, 1, 3, 0), &tz);
+        assert!(s.handled.contains_key("brief"));
+        let (due, changed) = s.take_due(&[], utc(2026, 12, 1, 4, 0), &tz);
+        assert!(due.is_empty());
+        assert!(changed);
+        assert!(s.handled.is_empty());
+    }
+
+    #[test]
+    fn schedule_state_survives_a_round_trip_to_disk() {
+        let tmp = tempdir();
+        assert_eq!(load_schedule_state(&tmp), ScheduleState::default());
+
+        let tz = plus6();
+        let recipes = vec![sched("Brief", "30 7 * * *")];
+        let due = update_schedule_state(&tmp, |s| s.take_due(&recipes, utc(2026, 12, 1, 3, 0), &tz));
+        assert!(due.is_empty());
+        assert!(schedule_state_path(&tmp).exists());
+
+        let due = update_schedule_state(&tmp, |s| s.take_due(&recipes, utc(2026, 12, 2, 1, 30), &tz));
+        assert_eq!(due.len(), 1);
+        update_schedule_state(&tmp, |s| {
+            s.mark_handled("brief", due[0].scheduled_for);
+            ((), true)
+        });
+        let on_disk = load_schedule_state(&tmp);
+        assert_eq!(on_disk.handled.get("brief"), Some(&due[0].scheduled_for));
+        assert!(on_disk.retry_after.is_empty());
+
+        // A corrupt file is treated as empty rather than crashing the loop.
+        std::fs::write(schedule_state_path(&tmp), "{ not json").unwrap();
+        assert_eq!(load_schedule_state(&tmp), ScheduleState::default());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     fn tempdir() -> std::path::PathBuf {
