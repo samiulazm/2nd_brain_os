@@ -49,6 +49,8 @@ import { HOME_OPEN_EVENT, HOME_CLOSE_EVENT } from './composables/useHomeView';
 import { openHomeAtLaunch, type Brief } from './lib/home';
 import { providerById, type ProviderId } from './lib/ai-providers';
 import HomeView from './components/HomeView.vue';
+import TrustView from './components/TrustView.vue';
+import { TRUST_OPEN_EVENT, TRUST_CLOSE_EVENT } from './composables/useTrustView';
 // v4.6.1 F2 — Type lens (center-pane filtered view of one type's members).
 const TypeLensView = defineAsyncComponent(() => import('./components/TypeLensView.vue'));
 import { TYPE_LENS_OPEN_EVENT, TYPE_LENS_CLOSE_EVENT } from './composables/useTypeLens';
@@ -2001,12 +2003,24 @@ function onCloseInbox() { inboxViewOpen.value = false; }
 // one comes back to Home. Opening Home itself clears the others.
 function onOpenHome() {
   homeOpen.value = true;
+  trustOpen.value = false;
   basesOpen.value = false;
   inboxViewOpen.value = false;
   typeLensOpen.value = false;
   viewOpen.value = false;
 }
 function onCloseHome() { homeOpen.value = false; }
+// Prodigy Brain — the trust page ("What the agents did"). It sits just
+// above Home among the overlays: opened from Home it covers Home, and
+// closing it comes back to Home.
+function onOpenTrust() {
+  trustOpen.value = true;
+  basesOpen.value = false;
+  inboxViewOpen.value = false;
+  typeLensOpen.value = false;
+  viewOpen.value = false;
+}
+function onCloseTrust() { trustOpen.value = false; }
 // v4.6.1 F2 — type lens content swap. Mutually exclusive with the other
 // center-pane overlays (mirrors basesOpen / inboxViewOpen). The open event
 // carries which type to focus; we pass it down as a prop so the view is
@@ -2098,6 +2112,7 @@ function onLeaveCenterOverlay() {
   if (basesOpen.value) basesOpen.value = false;
   if (typeLensOpen.value) typeLensOpen.value = false;
   if (viewOpen.value) viewOpen.value = false;
+  if (trustOpen.value) trustOpen.value = false;
   // A note being opened leaves Home, except the tabs the app restores by
   // itself right after it put Home up at launch.
   if (homeOpen.value && Date.now() - homeOpenedAtLaunch > 4000) homeOpen.value = false;
@@ -2112,6 +2127,8 @@ window.addEventListener(INBOX_OPEN_EVENT, onOpenInbox as EventListener);
 window.addEventListener(INBOX_CLOSE_EVENT, onCloseInbox as EventListener);
 window.addEventListener(HOME_OPEN_EVENT, onOpenHome as EventListener);
 window.addEventListener(HOME_CLOSE_EVENT, onCloseHome as EventListener);
+window.addEventListener(TRUST_OPEN_EVENT, onOpenTrust as EventListener);
+window.addEventListener(TRUST_CLOSE_EVENT, onCloseTrust as EventListener);
 window.addEventListener(TYPE_LENS_OPEN_EVENT, onOpenTypeLens as EventListener);
 window.addEventListener(TYPE_LENS_CLOSE_EVENT, onCloseTypeLens as EventListener);
 window.addEventListener(VIEW_OPEN_EVENT, onOpenView as EventListener);
@@ -2148,6 +2165,8 @@ onBeforeUnmount(() => {
   window.removeEventListener(INBOX_CLOSE_EVENT, onCloseInbox as EventListener);
   window.removeEventListener(HOME_OPEN_EVENT, onOpenHome as EventListener);
   window.removeEventListener(HOME_CLOSE_EVENT, onCloseHome as EventListener);
+  window.removeEventListener(TRUST_OPEN_EVENT, onOpenTrust as EventListener);
+  window.removeEventListener(TRUST_CLOSE_EVENT, onCloseTrust as EventListener);
   window.removeEventListener(TYPE_LENS_OPEN_EVENT, onOpenTypeLens as EventListener);
   window.removeEventListener(TYPE_LENS_CLOSE_EVENT, onCloseTypeLens as EventListener);
   window.removeEventListener(VIEW_OPEN_EVENT, onOpenView as EventListener);
@@ -2694,6 +2713,8 @@ const basesOpen = ref(false);
 const inboxViewOpen = ref(false);
 // Prodigy Brain — the Home ("Today") screen.
 const homeOpen = ref(false);
+// Prodigy Brain — the trust page.
+const trustOpen = ref(false);
 // v4.6.1 F2 — type lens (full-pane filtered list of one type's members).
 const typeLensOpen = ref(false);
 const typeLensName = ref('');
@@ -2737,7 +2758,8 @@ const showFormatBar = computed(
     !inboxViewOpen.value &&
     !typeLensOpen.value &&
     !viewPaneVisible.value &&
-    !homeOpen.value,
+    !homeOpen.value &&
+    !trustOpen.value,
 );
 const aiHasKey = ref(false);
 async function refreshAiHasKey() {
@@ -2926,9 +2948,10 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
           <InboxView v-else-if="inboxViewOpen" />
           <TypeLensView v-else-if="typeLensOpen" :type-name="typeLensName" />
           <ViewNoteList v-else-if="viewPaneVisible" />
+          <TrustView v-else-if="trustOpen" />
           <HomeView v-else-if="homeOpen" />
           <TileRoot v-else :node="tiles.root" @cursor="onCursor" @selection="onSelection" />
-          <StatsPill v-if="!basesOpen && !inboxViewOpen && !typeLensOpen && !viewPaneVisible && !homeOpen && settings.showWritingStats" :line="cursorLine" :col="cursorCol" :selection-text="selectionText" />
+          <StatsPill v-if="!basesOpen && !inboxViewOpen && !typeLensOpen && !viewPaneVisible && !homeOpen && !trustOpen && settings.showWritingStats" :line="cursorLine" :col="cursorCol" :selection-text="selectionText" />
         </div>
         <aside
           v-if="showRightSidebar && settings.outlineSide !== 'left'"

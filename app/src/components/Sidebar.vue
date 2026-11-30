@@ -17,6 +17,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icons.vue';
 import { HOME_OPEN_EVENT } from '../composables/useHomeView';
+import { TRUST_OPEN_EVENT } from '../composables/useTrustView';
 import FileTree from './FileTree.vue';
 import ViewsPanel from './ViewsPanel.vue';
 import SyncStatusPill from './SyncStatusPill.vue';
@@ -98,6 +99,10 @@ function openInbox() {
 // Prodigy Brain — Home: today's brief, capture, open loops, review queue.
 function openHome() {
   window.dispatchEvent(new CustomEvent(HOME_OPEN_EVENT));
+}
+// Prodigy Brain — the trust page: what the agents ran, sent and wrote.
+function openTrust() {
+  window.dispatchEvent(new CustomEvent(TRUST_OPEN_EVENT));
 }
 const inboxFiltering = computed(() => inbox.filterMode.value);
 
@@ -392,6 +397,10 @@ onBeforeUnmount(() => {
         <button v-if="hasFolder" class="sb__row" type="button" @click="openHome">
           <Icon name="home" :size="16" class="sb__row-icon" />
           <span class="sb__row-label">{{ t('sidebar.home') }}</span>
+        </button>
+        <button v-if="hasFolder" class="sb__row" type="button" data-testid="sidebar-trust" @click="openTrust">
+          <Icon name="eye" :size="16" class="sb__row-icon" />
+          <span class="sb__row-label">{{ t('home.trustTitle') }}</span>
         </button>
         <button
           v-if="hasFolder && settings.dailyNotesEnabled"

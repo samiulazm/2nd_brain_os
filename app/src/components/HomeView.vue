@@ -27,6 +27,7 @@ import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
 import { useToastsStore } from '../stores/toasts';
 import { useFiles } from '../composables/useFiles';
 import { useHomeView } from '../composables/useHomeView';
+import { useTrustView } from '../composables/useTrustView';
 import { useI18n } from '../i18n';
 import HomeSetup from './HomeSetup.vue';
 import {
@@ -61,6 +62,7 @@ const index = useWorkspaceIndexStore();
 const toasts = useToastsStore();
 const files = useFiles();
 const home = useHomeView();
+const { openTrust } = useTrustView();
 
 const folder = computed(() => workspace.currentFolder);
 
@@ -625,6 +627,9 @@ onBeforeUnmount(() => {
     </p>
 
     <footer class="home__foot">
+      <button class="home__more" type="button" data-testid="home-open-trust" @click="openTrust">
+        {{ t('home.trustLink') }}
+      </button>
       <label class="home__toggle">
         <input v-model="onLaunch" type="checkbox" />
         {{ t('home.showOnLaunch') }}
