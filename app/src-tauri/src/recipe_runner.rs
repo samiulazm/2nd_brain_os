@@ -836,8 +836,8 @@ pub async fn run_recipe(
         ended_at: None,
         status: RunStatus::Running.as_str().to_string(),
         workspace: workspace.to_string_lossy().to_string(),
-        provider: provider_for(recipe),
-        model: recipe.model.clone(),
+        provider: resolve_ai(recipe, default_ai().as_ref()).provider,
+        model: resolve_ai(recipe, default_ai().as_ref()).model,
         recipe: Some(RecipeMeta {
             name: recipe.name.clone(),
             path: recipe
@@ -1017,6 +1017,122 @@ fn provider_for(recipe: &Recipe) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Which model a recipe runs on
+// ---------------------------------------------------------------------------
+
+/// The provider and model the user chose in the app's AI settings. The
+/// settings live in the frontend, so it tells us (`recipes_set_default_ai`)
+/// at startup and whenever they change; the last value is also kept in the
+/// app's data folder so a run that starts before the window has loaded
+/// still knows it.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DefaultAi {
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+static DEFAULT_AI: once_cell::sync::Lazy<Mutex<Option<DefaultAi>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static DEFAULT_AI_FILE: once_cell::sync::OnceCell<PathBuf> = once_cell::sync::OnceCell::new();
+
+fn default_ai() -> Option<DefaultAi> {
+    DEFAULT_AI.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Called once at startup with the app's data folder.
+fn load_default_ai(dir: &Path) {
+    let file = dir.join("recipe-default-ai.json");
+    if let Some(saved) = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DefaultAi>(&raw).ok())
+        .filter(|d| !d.provider.trim().is_empty())
+    {
+        *DEFAULT_AI.lock().unwrap_or_else(|p| p.into_inner()) = Some(saved);
+    }
+    let _ = DEFAULT_AI_FILE.set(file);
+}
+
+/// The frontend reports the provider and model set in AI settings. A recipe
+/// that names no `provider:` runs on these.
+#[tauri::command]
+pub fn recipes_set_default_ai(provider: String, model: String, base_url: Option<String>) {
+    let next = DefaultAi {
+        provider: provider.trim().to_string(),
+        model: model.trim().to_string(),
+        base_url: base_url.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()),
+    };
+    if next.provider.is_empty() {
+        return;
+    }
+    let mut current = DEFAULT_AI.lock().unwrap_or_else(|p| p.into_inner());
+    if current.as_ref() == Some(&next) {
+        return;
+    }
+    if let Some(file) = DEFAULT_AI_FILE.get() {
+        if let Ok(json) = serde_json::to_string_pretty(&next) {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::fs::write(file, json) {
+                eprintln!("recipes: could not save the default model: {e}");
+            }
+        }
+    }
+    *current = Some(next);
+}
+
+/// What a recipe actually runs on.
+#[derive(Debug, Clone, PartialEq)]
+struct ResolvedAi {
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+}
+
+/// Decide the provider, model and endpoint for a recipe.
+///
+///   - a recipe that names a `provider:` gets exactly that, with its own
+///     `model:` or that provider's built-in fallback;
+///   - a recipe that names none runs on what the user chose in AI settings.
+///     It used to be assumed to mean Anthropic, so with only an OpenAI key
+///     every bundled recipe failed with "no API key";
+///   - with nothing chosen yet, Anthropic, so the error names a provider.
+fn resolve_ai(recipe: &Recipe, default: Option<&DefaultAi>) -> ResolvedAi {
+    let named = provider_for(recipe);
+    let from_settings = named.is_empty();
+    let default = default.filter(|d| !d.provider.trim().is_empty());
+    let provider = if !from_settings {
+        named
+    } else {
+        match default {
+            Some(d) => d.provider.trim().to_string(),
+            None => "anthropic".to_string(),
+        }
+    };
+    let canonical = resolve_provider(&provider).to_string();
+    let model = if !recipe.model.trim().is_empty() {
+        recipe.model.trim().to_string()
+    } else {
+        match default.filter(|d| from_settings && !d.model.trim().is_empty()) {
+            Some(d) => d.model.trim().to_string(),
+            None => match canonical.as_str() {
+                "anthropic" | "claude" => "claude-sonnet-4-6".to_string(),
+                "ollama" => "qwen2.5:7b".to_string(),
+                _ => "gpt-4.1-mini".to_string(),
+            },
+        }
+    };
+    let base_url = recipe
+        .base_url
+        .clone()
+        .or_else(|| default.filter(|_| from_settings).and_then(|d| d.base_url.clone()));
+    ResolvedAi { provider, model, base_url }
+}
+
 /// True when this recipe's provider needs an API key and none is stored.
 ///
 /// The on-change loop asks this after a failed run, so that a missing key
@@ -1025,12 +1141,7 @@ fn provider_for(recipe: &Recipe) -> String {
 /// `run_recipe_chat_loop` does below; if the two ever drift apart the only
 /// effect is that the ordinary backoff applies.
 pub(crate) fn key_missing(recipe: &Recipe) -> bool {
-    let provider = provider_for(recipe);
-    let provider = if provider.is_empty() {
-        "anthropic".to_string()
-    } else {
-        provider
-    };
+    let provider = resolve_ai(recipe, default_ai().as_ref()).provider;
     let canonical = resolve_provider(&provider).to_string();
     if canonical == "ollama" || ai_proxy::is_keyless_provider(&canonical) {
         return false;
@@ -1060,8 +1171,8 @@ pub fn prepare_run(
         ended_at: None,
         status: RunStatus::Running.as_str().to_string(),
         workspace: workspace.to_string_lossy().to_string(),
-        provider: provider_for(recipe),
-        model: recipe.model.clone(),
+        provider: resolve_ai(recipe, default_ai().as_ref()).provider,
+        model: resolve_ai(recipe, default_ai().as_ref()).model,
         recipe: Some(RecipeMeta {
             name: recipe.name.clone(),
             path: recipe
@@ -1294,7 +1405,7 @@ async fn run_recipe_chat_loop(
         api_format: Some(api_format.clone()),
         model: model.clone(),
         messages,
-        base_url: recipe.base_url.clone(),
+        base_url: resolve_ai(recipe, default_ai().as_ref()).base_url,
         tools: Some(recipe.tools.clone()),
         allow_write: Some(recipe.allow_write),
         run_id: Some(run_id.to_string()),
@@ -1763,6 +1874,7 @@ pub fn spawn_cron_loop(app: AppHandle) {
     // three together.
     if let Ok(dir) = super::portable::app_data_dir(app.path()) {
         recipes::set_schedule_state_dir(dir.join("recipe-schedule"));
+        load_default_ai(&dir);
     }
     tauri::async_runtime::spawn(async move {
         // True while a batch of scheduled runs is in progress. No new batch
@@ -1885,6 +1997,76 @@ mod tests {
             output: None,
         };
         assert_eq!(provider_for(&r), "ollama");
+    }
+
+    #[test]
+    fn a_recipe_with_no_provider_runs_on_the_model_from_ai_settings() {
+        let recipe = |provider: &str, model: &str, base_url: Option<&str>| Recipe {
+            name: "x".into(),
+            slug: "x".into(),
+            path: None,
+            trigger: TriggerKind::Manual,
+            schedule: None,
+            match_glob: None,
+            tag: None,
+            prompt: "".into(),
+            allow_write: false,
+            write_cap: 1,
+            provider: provider.into(),
+            model: model.into(),
+            base_url: base_url.map(str::to_string),
+            tools: vec![],
+            write_mode: WriteMode::Branch,
+            output: None,
+        };
+        let chosen = DefaultAi {
+            provider: "openai".into(),
+            model: "gpt-5.6".into(),
+            base_url: Some("https://proxy.example/v1".into()),
+        };
+        let run = |r: &Recipe, d: Option<&DefaultAi>| {
+            let a = resolve_ai(r, d);
+            (a.provider, a.model, a.base_url)
+        };
+
+        // The bundled recipes name no provider: they follow AI settings.
+        assert_eq!(
+            run(&recipe("", "", None), Some(&chosen)),
+            ("openai".into(), "gpt-5.6".into(), Some("https://proxy.example/v1".into()))
+        );
+        // The recipe's own model wins; the provider still comes from settings.
+        assert_eq!(
+            run(&recipe("", "gpt-5.4-mini", None), Some(&chosen)).1,
+            "gpt-5.4-mini"
+        );
+        // A recipe that names its provider is left alone: it does not pick
+        // up another provider's model or endpoint.
+        assert_eq!(
+            run(&recipe("anthropic", "", None), Some(&chosen)),
+            ("anthropic".into(), "claude-sonnet-4-6".into(), None)
+        );
+        assert_eq!(
+            run(&recipe("local", "", None), Some(&chosen)),
+            ("ollama".into(), "qwen2.5:7b".into(), None)
+        );
+        assert_eq!(
+            run(&recipe("openai", "", Some("http://127.0.0.1:8080/v1")), Some(&chosen)),
+            ("openai".into(), "gpt-4.1-mini".into(), Some("http://127.0.0.1:8080/v1".into()))
+        );
+        // Nothing chosen yet (or an empty report): Anthropic, as before, so
+        // the missing-key error names a provider.
+        assert_eq!(
+            run(&recipe("", "", None), None),
+            ("anthropic".into(), "claude-sonnet-4-6".into(), None)
+        );
+        let blank = DefaultAi { provider: "  ".into(), model: "x".into(), base_url: None };
+        assert_eq!(run(&recipe("", "", None), Some(&blank)).0, "anthropic");
+        // Settings with a provider but no model: that provider's fallback.
+        let no_model = DefaultAi { provider: "openai".into(), model: "".into(), base_url: None };
+        assert_eq!(
+            run(&recipe("", "", None), Some(&no_model)),
+            ("openai".into(), "gpt-4.1-mini".into(), None)
+        );
     }
 
     #[test]

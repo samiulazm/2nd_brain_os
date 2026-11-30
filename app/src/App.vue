@@ -47,6 +47,7 @@ const InboxView = defineAsyncComponent(() => import('./components/InboxView.vue'
 import { INBOX_OPEN_EVENT, INBOX_CLOSE_EVENT } from './composables/useInboxView';
 import { HOME_OPEN_EVENT, HOME_CLOSE_EVENT } from './composables/useHomeView';
 import { homeOnLaunch, worthOpening, type Brief } from './lib/home';
+import { providerById, type ProviderId } from './lib/ai-providers';
 import HomeView from './components/HomeView.vue';
 // v4.6.1 F2 — Type lens (center-pane filtered view of one type's members).
 const TypeLensView = defineAsyncComponent(() => import('./components/TypeLensView.vue'));
@@ -1015,6 +1016,21 @@ watchEffect(() => {
   if (!folder || IS_APP_STORE_BUILD || !hasGitBackend()) return;
   if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
   invoke('recipes_list', { workspace: folder }).catch(() => {});
+});
+
+// Prodigy Brain: tell the recipe runner which provider and model are set in
+// AI settings. A recipe that names no provider runs on these. The backend
+// used to assume Anthropic for such a recipe, so with a key for any other
+// provider every bundled recipe failed with "no API key".
+watchEffect(() => {
+  const provider = settings.aiProvider;
+  if (!provider) return;
+  const cfg = providerById(provider as ProviderId);
+  invoke('recipes_set_default_ai', {
+    provider,
+    model: settings.aiModel?.trim() || cfg?.defaultModel || '',
+    baseUrl: settings.aiBaseUrl?.trim() || null,
+  }).catch(() => {});
 });
 
 // Prodigy Brain: open Home once per launch, when a vault is open and the

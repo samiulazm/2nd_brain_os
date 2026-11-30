@@ -987,6 +987,7 @@ pub fn run_with(initial_file: Option<String>) {
             recipe_runner::recipes_accept_run,
             recipe_runner::recipes_reject_run,
             recipe_runner::recipes_undo_run,
+            recipe_runner::recipes_set_default_ai,
             cookbook::cookbook_list,
             cookbook::cookbook_get,
             cookbook::cookbook_install,

@@ -364,6 +364,69 @@ fn mark_stream_options_unsupported(key: &str) {
     }
 }
 
+/// Prodigy Brain: models that refuse function tools on Chat Completions
+/// unless reasoning is switched off for the request. Newer OpenAI reasoning
+/// models answer a tool request with a 400 naming `reasoning_effort`
+/// ("To use function tools, use /v1/responses or set reasoning_effort to
+/// 'none'"). The first such answer is retried once with
+/// `reasoning_effort: "none"`, and the model is remembered here so later
+/// turns send it straight away. Keyed as `"<provider>|<base_url>|<model>"`,
+/// in memory only.
+static REASONING_NONE_FOR_TOOLS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn reasoning_none_key(provider: &str, base_url: &str, model: &str) -> String {
+    format!("{provider}|{base_url}|{model}")
+}
+
+fn reasoning_none_needed(key: &str) -> bool {
+    REASONING_NONE_FOR_TOOLS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .map(|s| s.contains(key))
+        .unwrap_or(false)
+}
+
+fn mark_reasoning_none_needed(key: &str) {
+    if let Ok(mut s) = REASONING_NONE_FOR_TOOLS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+    {
+        s.insert(key.to_string());
+    }
+}
+
+/// What to change before trying an OpenAI-format request again, given the
+/// 400 it just got. `None` means the error is not one we know how to fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAiRetry {
+    /// Send `reasoning_effort: "none"`: the model will not take function
+    /// tools with reasoning on.
+    ReasoningNone,
+    /// Leave `stream_options` out: the server does not know the field.
+    NoStreamOptions,
+}
+
+fn openai_retry_for(
+    error_body: &str,
+    has_tools: bool,
+    reasoning_already_none: bool,
+    sent_stream_options: bool,
+) -> Option<OpenAiRetry> {
+    let lower = error_body.to_lowercase();
+    if has_tools && !reasoning_already_none && lower.contains("reasoning_effort") {
+        return Some(OpenAiRetry::ReasoningNone);
+    }
+    if sent_stream_options
+        && (lower.contains("stream_options")
+            || lower.contains("include_usage")
+            || lower.contains("unknown"))
+    {
+        return Some(OpenAiRetry::NoStreamOptions);
+    }
+    None
+}
+
 /// Monotonic suffix so two requests created in the same millisecond don't
 /// collide on `request_id`.
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2689,12 +2752,19 @@ async fn openai_one_turn(
     // server didn't recognise the field. See STREAM_OPTIONS_UNSUPPORTED.
     let cache_key = stream_options_cache_key(&req.provider, &base);
     let include_stream_options = !stream_options_unsupported(&cache_key);
-    let build_body = |with_options: bool| -> Value {
+    let has_tools = tools.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    let reasoning_key = reasoning_none_key(&req.provider, &base, &req.model);
+    let build_body = |with_options: bool, reasoning_none: bool| -> Value {
         let mut b = serde_json::json!({
             "model": req.model,
             "stream": true,
             "messages": history,
         });
+        if reasoning_none {
+            // See REASONING_NONE_FOR_TOOLS: this model takes function tools
+            // on this endpoint only with reasoning switched off.
+            b["reasoning_effort"] = serde_json::json!("none");
+        }
         if with_options {
             // OpenAI-compat servers only emit the final `usage` block when
             // the client opts in via `stream_options.include_usage`. The
@@ -2703,7 +2773,7 @@ async fn openai_one_turn(
             // tiers) reject it with a 400 — handled below.
             b["stream_options"] = serde_json::json!({"include_usage": true});
         }
-        if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        if has_tools {
             b["tools"] = tools.clone();
         }
         b
@@ -2735,36 +2805,42 @@ async fn openai_one_turn(
         }
     };
 
-    let mut resp = send_once(build_body(include_stream_options)).await?;
+    let mut with_options = include_stream_options;
+    let mut reasoning_none = has_tools && reasoning_none_needed(&reasoning_key);
+    let mut resp = send_once(build_body(with_options, reasoning_none)).await?;
 
-    if !resp.status().is_success() {
+    // A 400 that names a field we can do without is corrected and tried
+    // again: `stream_options` on servers that do not know it (substring
+    // match keeps this robust across "unknown body param", "unknown field",
+    // "include_usage not supported", ...), and reasoning on models that
+    // will not take function tools with it. Each is remembered, so the
+    // next request skips the bad first try. At most one retry per field.
+    for _ in 0..2 {
+        if resp.status().is_success() {
+            break;
+        }
         let status = resp.status();
-        // Retry once without `stream_options` if the server complained
-        // about it — single substring match keeps detection cheap and
-        // robust across "unknown body param", "unknown field",
-        // "include_usage not supported", etc. Cache the result so we
-        // skip the bad first request next time.
-        if status == reqwest::StatusCode::BAD_REQUEST && include_stream_options {
-            let txt = resp.text().await.unwrap_or_default();
-            let lower = txt.to_lowercase();
-            if lower.contains("stream_options")
-                || lower.contains("include_usage")
-                || lower.contains("unknown")
-            {
-                mark_stream_options_unsupported(&cache_key);
-                resp = send_once(build_body(false)).await?;
-                if !resp.status().is_success() {
-                    let s = resp.status();
-                    let t = resp.text().await.unwrap_or_default();
-                    return Err(format!("openai {s}: {t}"));
-                }
-            } else {
-                return Err(format!("openai {status}: {txt}"));
-            }
-        } else {
-            let txt = resp.text().await.unwrap_or_default();
+        let txt = resp.text().await.unwrap_or_default();
+        if status != reqwest::StatusCode::BAD_REQUEST {
             return Err(format!("openai {status}: {txt}"));
         }
+        match openai_retry_for(&txt, has_tools, reasoning_none, with_options) {
+            Some(OpenAiRetry::ReasoningNone) => {
+                mark_reasoning_none_needed(&reasoning_key);
+                reasoning_none = true;
+            }
+            Some(OpenAiRetry::NoStreamOptions) => {
+                mark_stream_options_unsupported(&cache_key);
+                with_options = false;
+            }
+            None => return Err(format!("openai {status}: {txt}")),
+        }
+        resp = send_once(build_body(with_options, reasoning_none)).await?;
+    }
+    if !resp.status().is_success() {
+        let s = resp.status();
+        let t = resp.text().await.unwrap_or_default();
+        return Err(format!("openai {s}: {t}"));
     }
 
     // DEBUG (gemini thought_signature hunt): if the env var is set, dump
@@ -3090,6 +3166,34 @@ mod tests {
             );
             assert!(!names.is_empty(), "read tools must still be offered");
         }
+    }
+
+    #[test]
+    fn an_openai_400_about_a_field_we_can_drop_is_retried() {
+        use super::{openai_retry_for, OpenAiRetry};
+        // The answer a newer OpenAI reasoning model gives to a tool request.
+        let reasoning = r#"{"error":{"message":"Function tools with reasoning_effort are not supported for gpt-5.6-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.","type":"invalid_request_error","param":"reasoning_effort","code":null}}"#;
+        assert_eq!(openai_retry_for(reasoning, true, false, true), Some(OpenAiRetry::ReasoningNone));
+        // Already sent with reasoning off: retrying the same way would loop.
+        assert_eq!(openai_retry_for(reasoning, true, true, true), None);
+        // No tools in the request: the complaint is about something else.
+        assert_eq!(openai_retry_for(reasoning, false, false, false), None);
+
+        // An older self-hosted server that does not know stream_options.
+        let options = r#"{"error":"unknown body param: stream_options"}"#;
+        assert_eq!(openai_retry_for(options, true, false, true), Some(OpenAiRetry::NoStreamOptions));
+        assert_eq!(openai_retry_for(options, true, false, false), None, "already left out");
+
+        // Anything else is a real error and is reported as it is.
+        assert_eq!(openai_retry_for(r#"{"error":{"message":"The model does not exist"}}"#, true, false, true), None);
+        assert_eq!(openai_retry_for("", true, false, true), None);
+
+        // The memo is per provider, endpoint and model.
+        let key = super::reasoning_none_key("openai", "https://api.openai.com/v1", "test-model-for-memo");
+        assert!(!super::reasoning_none_needed(&key));
+        super::mark_reasoning_none_needed(&key);
+        assert!(super::reasoning_none_needed(&key));
+        assert!(!super::reasoning_none_needed(&super::reasoning_none_key("openai", "https://api.openai.com/v1", "another-model")));
     }
 
     #[test]
