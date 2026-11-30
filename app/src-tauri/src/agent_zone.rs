@@ -346,6 +346,20 @@ pub fn read_journal(run_dir: &Path) -> Result<Vec<JournalEntry>, String> {
     serde_json::from_str(&raw).map_err(|e| format!("journal is not readable: {e}"))
 }
 
+/// What a run wrote, for showing to the user: its journal, or the journal
+/// as it stood before the run was undone. The flag says which.
+pub fn written(run_dir: &Path) -> (Vec<JournalEntry>, bool) {
+    let undone = run_dir.join(JOURNAL_UNDONE);
+    if undone.exists() {
+        let entries = fs::read_to_string(&undone)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        return (entries, true);
+    }
+    (read_journal(run_dir).unwrap_or_default(), false)
+}
+
 /// Reverse a zone run: delete what it created and restore what it changed.
 ///
 /// A file whose content no longer matches what the agent wrote has been

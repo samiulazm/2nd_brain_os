@@ -852,6 +852,10 @@ pub async fn run_recipe(
         cost_usd_estimate: 0.0,
         error: None,
         accepted: None,
+        sent_recorded: true,
+        notes_sent: Vec::new(),
+        secrets_removed: 0,
+        stopped_by: None,
     };
 
     // Cooldown slot is freed automatically by `_cooldown_guard` if we
@@ -895,7 +899,12 @@ pub async fn run_recipe(
         path,
         fallback: brief.clone(),
     });
-    let prompt_resolved = recipe.resolved_prompt(&ctx);
+    // The prompt carries text gathered from the vault (the brief, the
+    // goals), so obvious secrets are taken out of it like out of any tool
+    // result.
+    let prompt_clean = brain_core::redact::redact(&recipe.resolved_prompt(&ctx));
+    handle.record_sent(&[], prompt_clean.removed);
+    let prompt_resolved = prompt_clean.text;
     let _ = handle.append_step(serde_json::json!({
         "kind": "prompt",
         "role": "user",
@@ -1209,6 +1218,10 @@ pub fn prepare_run(
         cost_usd_estimate: 0.0,
         error: None,
         accepted: None,
+        sent_recorded: true,
+        notes_sent: Vec::new(),
+        secrets_removed: 0,
+        stopped_by: None,
     };
     let handle = RunHandle::create(workspace, &run_id, meta.clone())?;
     handle.emit_run_started(&meta)?;
@@ -1405,8 +1418,11 @@ async fn run_recipe_chat_loop(
         "You are a Prodigy Brain agent running a recipe ({}).\n\
          Allowed tools: {tools_list}.\n\
          Write-cap: {} (writes beyond this will be refused).\n\
-         Use the tools to gather information and (when allow-write is set) save results.\n",
-        recipe.name, recipe.write_cap
+         Use the tools to gather information and (when allow-write is set) save results.\n\n{}\n",
+        recipe.name,
+        recipe.write_cap,
+        // Said by code in every run, whatever the recipe's own prompt says.
+        brain_core::redact::UNTRUSTED_RULE
     );
 
     let messages = vec![
@@ -1440,6 +1456,8 @@ async fn run_recipe_chat_loop(
         // mint one. The Agent Panel (frontend) is the consumer of this
         // field; recipes invoke ai_chat in-process and don't race events.
         request_id: None,
+        max_seconds: Some(recipe.max_seconds),
+        max_cost_usd: Some(recipe.max_cost_usd),
     };
 
     // ----- 3. Pre-checkout agent branch + install write-cap -----
@@ -1525,9 +1543,21 @@ async fn run_recipe_chat_loop(
 
     // Final assistant text → append to run.md regardless of error so a
     // partial run is inspectable.
-    let chat_result_text: Result<String, String> = match &chat_result {
-        Ok((text, _ti, _to)) => Ok(text.clone()),
-        Err(e) => Err(e.clone()),
+    // What the run sent out, and whether a limit ended it. Both go into
+    // the run record, which is what the trust page reads.
+    let sent_log = handle.outbound();
+    {
+        let mut m = meta_arc.lock().unwrap();
+        m.notes_sent = sent_log.notes.clone();
+        m.secrets_removed = sent_log.secrets_removed;
+        m.stopped_by = sent_log.stopped_by.clone();
+    }
+    // A run a limit stopped is not a finished run: it ends as an error
+    // that says why, and the note it was reading stays pending.
+    let chat_result_text: Result<String, String> = match (&chat_result, &sent_log.stopped_by) {
+        (Ok(_), Some(why)) => Err(format!("stopped: {why}")),
+        (Ok((text, _ti, _to)), None) => Ok(text.clone()),
+        (Err(e), _) => Err(e.clone()),
     };
     if let Ok(text) = &chat_result_text {
         if !text.is_empty() {
@@ -1598,7 +1628,7 @@ async fn run_recipe_chat_loop(
         }));
     }
 
-    chat_result.map(|_| ())
+    chat_result_text.map(|_| ())
 }
 
 /// Check out the given branch — assume it already exists (the caller
@@ -2011,6 +2041,8 @@ mod tests {
             prompt: "".into(),
             allow_write: false,
             write_cap: 1,
+            max_seconds: 300,
+            max_cost_usd: 1.0,
             provider: "local".into(),
             model: "qwen2.5:1.5b".into(),
             base_url: None,
@@ -2034,6 +2066,8 @@ mod tests {
             prompt: "".into(),
             allow_write: false,
             write_cap: 1,
+            max_seconds: 300,
+            max_cost_usd: 1.0,
             provider: provider.into(),
             model: model.into(),
             base_url: base_url.map(str::to_string),
@@ -2104,6 +2138,8 @@ mod tests {
             prompt: "".into(),
             allow_write: false,
             write_cap: 1,
+            max_seconds: 300,
+            max_cost_usd: 1.0,
             provider: "anthropic".into(),
             model: "claude".into(),
             base_url: None,

@@ -69,6 +69,48 @@ pub struct RunHandle {
     trace_file: Mutex<Option<fs::File>>,
     /// run.md writer — append-mode.
     run_md_file: Mutex<Option<fs::File>>,
+    /// What this run sent out, and why it stopped early if it did.
+    outbound: Mutex<OutboundLog>,
+}
+
+/// What one run sent to its provider (see `outbound.rs`). Kept on the run
+/// handle while the run is going, and copied into `meta.json` at the end.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutboundLog {
+    /// Notes whose text was in a tool result, vault-relative, in the order
+    /// they were first sent.
+    pub notes: Vec<String>,
+    pub secrets_removed: u64,
+    /// Set when a time or cost limit ended the run.
+    pub stopped_by: Option<String>,
+}
+
+impl OutboundLog {
+    /// The list is for a person to read; a run that somehow touches more
+    /// notes than this still counts them in its trace.
+    pub const MAX_NOTES: usize = 500;
+}
+
+impl RunHandle {
+    /// Write down what one tool result (or the prompt) carried out.
+    pub fn record_sent(&self, notes: &[String], secrets_removed: usize) {
+        let mut log = self.outbound.lock().unwrap();
+        for note in notes {
+            if log.notes.len() < OutboundLog::MAX_NOTES && !log.notes.contains(note) {
+                log.notes.push(note.clone());
+            }
+        }
+        log.secrets_removed += secrets_removed as u64;
+    }
+
+    /// A limit ended the run.
+    pub fn stop(&self, why: &str) {
+        self.outbound.lock().unwrap().stopped_by = Some(why.to_string());
+    }
+
+    pub fn outbound(&self) -> OutboundLog {
+        self.outbound.lock().unwrap().clone()
+    }
 }
 
 /// Trace step structure used by `append_trace`. The `kind` enum mirrors C2.
@@ -119,6 +161,12 @@ pub struct TraceStep {
     pub tokens_out_total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd_estimate: Option<f64>,
+    /// On a `tool_result`: the notes whose text this result carried to the
+    /// provider, and how many secrets were taken out of it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_sent: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_removed: Option<u64>,
 }
 
 /// Hard cap from C2: result strings written to trace.jsonl are clipped to
@@ -289,6 +337,7 @@ impl RunHandle {
             seq: Mutex::new(0),
             trace_file: Mutex::new(Some(trace_file)),
             run_md_file: Mutex::new(Some(run_md_file)),
+            outbound: Mutex::new(OutboundLog::default()),
         };
 
         // Seed first line with `run_started`.
@@ -417,6 +466,13 @@ impl RunHandle {
         }
         if let Value::Object(map) = &mut meta {
             map.insert("status".to_string(), Value::String(status.to_string()));
+            // What a chat run sent out, like a recipe run's record has.
+            let log = self.outbound();
+            if !log.notes.is_empty() {
+                map.insert("notes_sent".to_string(), json!(log.notes));
+            }
+            map.insert("secrets_removed".to_string(), json!(log.secrets_removed));
+            map.insert("sent_recorded".to_string(), json!(true));
             map.insert("ended_at".to_string(), Value::from(unix_secs_now()));
             map.insert(
                 "tokens".to_string(),
@@ -525,6 +581,10 @@ mod tests {
             cost_usd_estimate: 0.0,
             error: None,
             accepted: None,
+            sent_recorded: false,
+            notes_sent: Vec::new(),
+            secrets_removed: 0,
+            stopped_by: None,
         };
         h.finalize(&meta).expect("finalize must survive a removed run dir");
 
@@ -724,6 +784,19 @@ pub struct RunMeta {
     pub error: Option<String>,
     #[serde(default)]
     pub accepted: Option<bool>,
+    /// True once the app writes down what a run sent. A record from before
+    /// that has an empty list which means "not known", not "nothing".
+    #[serde(default)]
+    pub sent_recorded: bool,
+    /// Notes whose text went to the provider in this run (vault-relative).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes_sent: Vec<String>,
+    /// Obvious secrets taken out of what was sent.
+    #[serde(default)]
+    pub secrets_removed: u64,
+    /// The time or cost limit that ended the run, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
 }
 
 impl RunHandle {
@@ -788,6 +861,7 @@ impl RunHandle {
             seq: Mutex::new(0),
             trace_file: Mutex::new(Some(trace_file)),
             run_md_file: Mutex::new(Some(run_md_file)),
+            outbound: Mutex::new(OutboundLog::default()),
         })
     }
 

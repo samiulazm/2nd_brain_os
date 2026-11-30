@@ -36,6 +36,8 @@ allow-write: true                # default false — required if prompt asks for
 write-mode: branch               # branch (default) = review branch + Accept/Reject; zone = direct writes into brain/ and inbox/ with Undo
 output: "brain/briefs/{{date:YYYY-MM-DD}}.md"   # optional (zone mode): the app saves the model's final answer to this note
 write-cap: 5                     # default 5, hard upper bound 50 — refusal bails before any side-effect
+max-seconds: 300                 # default 300, ceiling 3600 — the run is stopped between steps once it has taken this long
+max-cost-usd: 1.00               # default 1.00, ceiling 20 — …or once it has cost about this much (models with a known price)
 provider: claude                 # optional: claude | openai | anthropic | gemini | ollama | local | …
 model: claude-sonnet-4-6         # optional, falls back to user's default model for the provider
 base_url: https://api.x          # optional, only when self-hosting an OpenAI-compatible endpoint

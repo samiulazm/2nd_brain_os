@@ -265,6 +265,13 @@ pub struct ChatRequest {
     pub workspace: Option<String>,
     #[serde(default)]
     pub tool_loop_cap: Option<u32>,
+    /// Stop the tool loop, between steps, after this many seconds or once
+    /// it has cost about this much. The recipe runner sets both from the
+    /// recipe; the chat panel sets neither.
+    #[serde(default)]
+    pub max_seconds: Option<u64>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
     /// Optional caller-provided request id. When present, the backend uses
     /// this instead of `make_request_id()` so the frontend can wire its
     /// event listeners BEFORE invoking the command — closes a race where
@@ -2040,13 +2047,6 @@ fn workspace_from_req(req: &ChatRequest) -> Option<PathBuf> {
 
 /// Trim a result Value to a string preview suitable for the trace's
 /// truncated `result` field. Keeps the full JSON in memory only briefly.
-fn json_preview(v: &Value) -> String {
-    match serde_json::to_string(v) {
-        Ok(s) => s,
-        Err(_) => v.to_string(),
-    }
-}
-
 // ---- Anthropic tool-call loop --------------------------------------------
 
 pub async fn run_chat_anthropic_loop(
@@ -2058,6 +2058,7 @@ pub async fn run_chat_anthropic_loop(
     run_handle: Option<Arc<RunHandle>>,
 ) -> Result<(String, u64, u64), String> {
     let cap = req.tool_loop_cap.unwrap_or(8).max(1).min(20);
+    let started = std::time::Instant::now();
     let workspace = workspace_from_req(req);
     // Accumulate run-level token totals across each turn. Anthropic
     // resets `usage` per request, so summing per-turn is the right move.
@@ -2106,6 +2107,19 @@ pub async fn run_chat_anthropic_loop(
     for iter in 0..cap {
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled());
+        }
+        // A run has a time limit and a cost limit. Checked here, before a
+        // model call, so it stops between steps and keeps what it wrote.
+        if let Some(why) = super::outbound::over_limit(req, started, tokens_in_total, tokens_out_total) {
+            if let Some(rh) = &run_handle {
+                rh.stop(&why);
+                let _ = rh.append_trace(TraceStep {
+                    kind: "note".to_string(),
+                    text: Some(format!("stopped: {why}")),
+                    ..Default::default()
+                });
+            }
+            return Ok((last_text, tokens_in_total, tokens_out_total));
         }
         if let Some(rh) = &run_handle {
             let _ = rh.append_trace(TraceStep {
@@ -2224,7 +2238,19 @@ pub async fn run_chat_anthropic_loop(
                     (Value::String(err.clone()), Some(err))
                 }
             };
-            let preview = json_preview(&result_value);
+            // What the model is handed: secrets removed, note text fenced
+            // as data, and the notes it came from written down (outbound.rs).
+            let sent = super::outbound::for_model(
+                workspace.as_deref(),
+                name,
+                args,
+                &result_value,
+                error_str.is_some(),
+            );
+            if let Some(rh) = &run_handle {
+                rh.record_sent(&sent.notes, sent.secrets_removed);
+            }
+            let preview = sent.text.clone();
             // Emit tool-result event.
             let _ = app.emit(
                 "solomd://ai-tool-result",
@@ -2245,6 +2271,8 @@ pub async fn run_chat_anthropic_loop(
                     tool_call_id: Some(id.clone()),
                     result: Some(preview.clone()),
                     error: error_str.clone(),
+                    notes_sent: (!sent.notes.is_empty()).then(|| sent.notes.clone()),
+                    secrets_removed: (sent.secrets_removed > 0).then_some(sent.secrets_removed as u64),
                     ..Default::default()
                 });
                 let body_preview: String = preview.chars().take(2048).collect();
@@ -2522,6 +2550,7 @@ pub async fn run_chat_openai_loop(
     run_handle: Option<Arc<RunHandle>>,
 ) -> Result<(String, u64, u64), String> {
     let cap = req.tool_loop_cap.unwrap_or(8).max(1).min(20);
+    let started = std::time::Instant::now();
     let workspace = workspace_from_req(req);
     // Run-level token totals — OpenAI Chat Completions resets `usage`
     // per request, so a per-turn sum is the right accounting.
@@ -2555,6 +2584,19 @@ pub async fn run_chat_openai_loop(
     for iter in 0..cap {
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled());
+        }
+        // A run has a time limit and a cost limit. Checked here, before a
+        // model call, so it stops between steps and keeps what it wrote.
+        if let Some(why) = super::outbound::over_limit(req, started, tokens_in_total, tokens_out_total) {
+            if let Some(rh) = &run_handle {
+                rh.stop(&why);
+                let _ = rh.append_trace(TraceStep {
+                    kind: "note".to_string(),
+                    text: Some(format!("stopped: {why}")),
+                    ..Default::default()
+                });
+            }
+            return Ok((last_text, tokens_in_total, tokens_out_total));
         }
         if let Some(rh) = &run_handle {
             let _ = rh.append_trace(TraceStep {
@@ -2686,7 +2728,19 @@ pub async fn run_chat_openai_loop(
                     (Value::String(err.clone()), Some(err))
                 }
             };
-            let preview = json_preview(&result_value);
+            // What the model is handed: secrets removed, note text fenced
+            // as data, and the notes it came from written down (outbound.rs).
+            let sent = super::outbound::for_model(
+                workspace.as_deref(),
+                name,
+                args,
+                &result_value,
+                error_str.is_some(),
+            );
+            if let Some(rh) = &run_handle {
+                rh.record_sent(&sent.notes, sent.secrets_removed);
+            }
+            let preview = sent.text.clone();
             let _ = app.emit(
                 "solomd://ai-tool-result",
                 ToolResultEvent {
@@ -2706,6 +2760,8 @@ pub async fn run_chat_openai_loop(
                     tool_call_id: Some(id.clone()),
                     result: Some(preview.clone()),
                     error: error_str.clone(),
+                    notes_sent: (!sent.notes.is_empty()).then(|| sent.notes.clone()),
+                    secrets_removed: (sent.secrets_removed > 0).then_some(sent.secrets_removed as u64),
                     ..Default::default()
                 });
                 let body_preview: String = preview.chars().take(2048).collect();
@@ -3070,6 +3126,8 @@ mod tests {
             workspace: None,
             tool_loop_cap: None,
             request_id: None,
+            max_seconds: None,
+            max_cost_usd: None,
         }
     }
 

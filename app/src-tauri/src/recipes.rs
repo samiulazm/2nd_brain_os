@@ -163,6 +163,10 @@ struct RecipeRaw {
     allow_write: bool,
     #[serde(default, rename = "write-cap")]
     write_cap: Option<u32>,
+    #[serde(default, rename = "max-seconds")]
+    max_seconds: Option<u64>,
+    #[serde(default, rename = "max-cost-usd")]
+    max_cost_usd: Option<f64>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -198,6 +202,10 @@ pub struct Recipe {
     pub prompt: String,
     pub allow_write: bool,
     pub write_cap: u32,
+    /// The run is stopped, between steps, once it has taken this long…
+    pub max_seconds: u64,
+    /// …or has cost about this much (where the model's price is known).
+    pub max_cost_usd: f64,
     /// `claude` / `openai` / `anthropic` / `ollama` / `local` (alias of
     /// ollama, P5 contract). Empty = use the user's default AI provider.
     pub provider: String,
@@ -642,6 +650,17 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         write_cap = WRITE_CAP_MAX;
     }
 
+    // A run always has a time limit and a cost limit; a recipe can only
+    // move them within a ceiling.
+    let max_seconds = raw
+        .max_seconds
+        .unwrap_or(super::outbound::MAX_SECONDS_DEFAULT)
+        .clamp(10, super::outbound::MAX_SECONDS_CEILING);
+    let max_cost_usd = match raw.max_cost_usd {
+        Some(c) if c.is_finite() && c > 0.0 => c.min(super::outbound::MAX_COST_USD_CEILING),
+        _ => super::outbound::MAX_COST_USD_DEFAULT,
+    };
+
     let slug = Recipe::slugify(&raw.name);
     let write_mode = match raw.write_mode.as_deref().map(str::trim) {
         None | Some("") | Some("branch") => WriteMode::Branch,
@@ -737,6 +756,8 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         prompt: raw.prompt,
         allow_write: raw.allow_write,
         write_cap,
+        max_seconds,
+        max_cost_usd,
         provider: raw.provider.unwrap_or_default(),
         model: raw.model.unwrap_or_default(),
         base_url: raw.base_url,
@@ -770,6 +791,13 @@ pub fn recipe_to_yaml(recipe: &Recipe) -> String {
         "write-cap".into(),
         serde_yaml::Value::Number((recipe.write_cap as u64).into()),
     );
+    // Written only when the recipe moved them off the defaults.
+    if recipe.max_seconds != super::outbound::MAX_SECONDS_DEFAULT {
+        map.insert("max-seconds".into(), serde_yaml::Value::Number(recipe.max_seconds.into()));
+    }
+    if (recipe.max_cost_usd - super::outbound::MAX_COST_USD_DEFAULT).abs() > 1e-9 {
+        map.insert("max-cost-usd".into(), serde_yaml::Value::Number(recipe.max_cost_usd.into()));
+    }
     if !recipe.provider.is_empty() {
         map.insert("provider".into(), recipe.provider.clone().into());
     }
@@ -1212,6 +1240,30 @@ tools:
 "#;
         let err = parse_recipe(yaml, None).unwrap_err();
         assert!(err.contains("allow-write"), "got: {err}");
+    }
+
+    #[test]
+    fn a_run_always_has_a_time_and_a_cost_limit() {
+        let base = "name: X\ntrigger: manual\nprompt: hi\n";
+        let r = parse_recipe(base, None).expect("parse");
+        assert_eq!(r.max_seconds, super::super::outbound::MAX_SECONDS_DEFAULT);
+        assert_eq!(r.max_cost_usd, super::super::outbound::MAX_COST_USD_DEFAULT);
+        let yaml = recipe_to_yaml(&r);
+        assert!(!yaml.contains("max-seconds") && !yaml.contains("max-cost-usd"), "{yaml}");
+
+        let r = parse_recipe(&format!("{base}max-seconds: 45\nmax-cost-usd: 0.05\n"), None).expect("parse");
+        assert_eq!((r.max_seconds, r.max_cost_usd), (45, 0.05));
+        let again = parse_recipe(&recipe_to_yaml(&r), None).expect("round trip");
+        assert_eq!((again.max_seconds, again.max_cost_usd), (45, 0.05));
+
+        // A recipe cannot switch the limits off or lift them past the ceiling.
+        let r = parse_recipe(&format!("{base}max-seconds: 0\nmax-cost-usd: -1\n"), None).expect("parse");
+        assert_eq!((r.max_seconds, r.max_cost_usd), (10, super::super::outbound::MAX_COST_USD_DEFAULT));
+        let r = parse_recipe(&format!("{base}max-seconds: 999999\nmax-cost-usd: 5000\n"), None).expect("parse");
+        assert_eq!(
+            (r.max_seconds, r.max_cost_usd),
+            (super::super::outbound::MAX_SECONDS_CEILING, super::super::outbound::MAX_COST_USD_CEILING)
+        );
     }
 
     #[test]

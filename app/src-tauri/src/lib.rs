@@ -82,6 +82,8 @@ pub mod agent_run;
 pub mod agent_tools;
 // Prodigy Brain — where a recipe may write directly, and how to undo it.
 pub mod agent_zone;
+// Prodigy Brain — the trust page: what ran, what was sent where, what it cost.
+pub mod trust;
 // Prodigy Brain — memory tools backed by the shared `brain-core` crate.
 pub mod brain_tools;
 // v4.0 — provider pricing table for cost estimates written into
@@ -110,6 +112,7 @@ pub mod recipe_runner;
 // Prodigy Brain — the on-change trigger: pure decisions and ledger, then
 // the loop that drives them (which needs the recipe runner).
 pub mod on_change;
+pub mod outbound;
 // Prodigy Brain — background presence, the part with no desktop in it. The
 // tray half (presence_tray.rs) is desktop only and lives in runner.rs.
 pub mod presence;
@@ -500,6 +503,7 @@ pub fn run() {
             brain_tools::brain_privacy_set_folders,
             brain_tools::brain_privacy_mark,
             brain_tools::brain_note_private,
+            trust::trust_report,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,

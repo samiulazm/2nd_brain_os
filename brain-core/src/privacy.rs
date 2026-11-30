@@ -142,7 +142,7 @@ fn front_of(path: &Path) -> Option<String> {
 
 /// A vault-relative path with forward slashes, whichever way the two
 /// paths were written (a canonical Windows path starts with `\\?\`).
-fn rel_of(workspace: &Path, path: &Path) -> String {
+pub fn rel_path(workspace: &Path, path: &Path) -> String {
     let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_string();
     let ws = plain(workspace);
     let ws = ws.trim_end_matches('/');
@@ -175,7 +175,7 @@ impl Guard {
     /// Why this note may not be shown to a model, or `None` when it may.
     /// A file that cannot be read is not private; reading it fails anyway.
     pub fn blocked(&self, path: &Path) -> Option<&'static str> {
-        if self.privacy.excludes(&rel_of(&self.workspace, path)) {
+        if self.privacy.excludes(&rel_path(&self.workspace, path)) {
             return Some(WHY_FOLDER);
         }
         front_of(path).filter(|head| marked_private(head)).map(|_| WHY_MARKED)
@@ -183,7 +183,7 @@ impl Guard {
 
     /// Is everything under this folder private?
     pub fn folder_blocked(&self, folder: &Path) -> bool {
-        self.privacy.excludes(&rel_of(&self.workspace, folder))
+        self.privacy.excludes(&rel_path(&self.workspace, folder))
     }
 
     pub fn allows(&self, path: &Path) -> bool {
@@ -240,7 +240,7 @@ pub fn summary(workspace: &Path) -> Summary {
     for path in workspace::walk_markdown_files(workspace) {
         match guard.blocked(&path) {
             Some(WHY_FOLDER) => in_folders += 1,
-            Some(_) => marked.push(rel_of(workspace, &path)),
+            Some(_) => marked.push(rel_path(workspace, &path)),
             None => {}
         }
     }
@@ -341,7 +341,7 @@ mod tests {
         Privacy::of(vec!["health".into()]).save(&v).unwrap();
         assert_eq!(Privacy::load(&v).exclude, vec!["health"]);
 
-        let seen: Vec<String> = walk(&v).iter().map(|p| rel_of(&v, p)).collect();
+        let seen: Vec<String> = walk(&v).iter().map(|p| rel_path(&v, p)).collect();
         assert_eq!(seen, vec!["Daily/monday.md"]);
         assert!(walk_in(&v, &v.join("Health")).is_empty());
 

@@ -104,6 +104,9 @@ mod agent_tools;
 // Prodigy Brain — where a recipe may write directly, and how to undo it.
 #[path = "agent_zone.rs"]
 mod agent_zone;
+// Prodigy Brain — the trust page: what ran, what was sent where, what it cost.
+#[path = "trust.rs"]
+mod trust;
 // Prodigy Brain — memory tools backed by the shared `brain-core` crate.
 #[path = "brain_tools.rs"]
 mod brain_tools;
@@ -134,6 +137,10 @@ mod recipe_runner;
 // the loop that drives them.
 #[path = "on_change.rs"]
 mod on_change;
+// Prodigy Brain — what is handed to a model: secrets out, vault text
+// fenced as data, the notes that were sent written down, run limits.
+#[path = "outbound.rs"]
+mod outbound;
 #[path = "on_change_runner.rs"]
 mod on_change_runner;
 // Prodigy Brain — background presence: settings and quiet hours, then the
@@ -943,6 +950,7 @@ pub fn run_with(initial_file: Option<String>) {
             brain_tools::brain_privacy_set_folders,
             brain_tools::brain_privacy_mark,
             brain_tools::brain_note_private,
+            trust::trust_report,
             presence_tray::presence_get,
             presence_tray::presence_set,
             presence_tray::presence_request_quit,
