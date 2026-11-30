@@ -547,6 +547,82 @@ fn give_feedback(workspace: &Path, path: &str, feedback: &str) -> Result<Value, 
     memory::give_feedback(workspace, &abs, feedback)
 }
 
+// ---------------------------------------------------------------------------
+// Privacy: what never leaves the machine (brain_core::privacy)
+// ---------------------------------------------------------------------------
+//
+// What is private is the user's to say. These are commands for the app's
+// screens; none of them is an agent tool, and a test keeps it that way.
+
+/// The folders kept away from AI in this vault, how many notes they hold,
+/// and the notes marked `ai: never`.
+#[tauri::command]
+pub async fn brain_privacy_summary(workspace: String) -> Result<brain_core::privacy::Summary, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || brain_core::privacy::summary(&ws))
+        .await
+        .map_err(|e| format!("brain_privacy_summary join: {e}"))
+}
+
+/// Replace the list of folders kept away from AI.
+#[tauri::command]
+pub async fn brain_privacy_set_folders(
+    workspace: String,
+    folders: Vec<String>,
+) -> Result<brain_core::privacy::Summary, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || privacy_set_folders(&ws, folders))
+        .await
+        .map_err(|e| format!("brain_privacy_set_folders join: {e}"))?
+}
+
+fn privacy_set_folders(workspace: &Path, folders: Vec<String>) -> Result<brain_core::privacy::Summary, String> {
+    brain_core::privacy::Privacy::of(folders).save(workspace)?;
+    Ok(brain_core::privacy::summary(workspace))
+}
+
+/// Mark one note `ai: never`, or take the mark away. Returns whether the
+/// note is private afterwards (it still is when its folder is excluded).
+#[tauri::command]
+pub async fn brain_privacy_mark(workspace: String, path: String, private: bool) -> Result<bool, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || privacy_mark(&ws, &path, private))
+        .await
+        .map_err(|e| format!("brain_privacy_mark join: {e}"))?
+}
+
+fn privacy_mark(workspace: &Path, path: &str, private: bool) -> Result<bool, String> {
+    let abs = memory::resolve_existing(workspace, path)?;
+    let raw = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+    let next = brain_core::privacy::set_marked(&raw, private);
+    if next != raw {
+        std::fs::write(&abs, next).map_err(|e| e.to_string())?;
+    }
+    Ok(!brain_core::privacy::allows(workspace, &abs))
+}
+
+/// May the text of the note open in the editor be sent to a model? Asked
+/// by the chat panel and the rewrite overlay before they attach it. `text`
+/// is what the editor holds, which may be newer than the file.
+#[tauri::command]
+pub async fn brain_note_private(workspace: Option<String>, path: Option<String>, text: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        note_private(workspace.as_deref().map(Path::new), path.as_deref().map(Path::new), &text)
+    })
+    .await
+    .map_err(|e| format!("brain_note_private join: {e}"))
+}
+
+fn note_private(workspace: Option<&Path>, path: Option<&Path>, text: &str) -> bool {
+    if brain_core::privacy::marked_private(text) {
+        return true;
+    }
+    match (workspace, path) {
+        (Some(ws), Some(p)) => !brain_core::privacy::allows(ws, p),
+        _ => false,
+    }
+}
+
 /// Whether the app can write into a folder. `reason` is empty, `missing`
 /// or `blocked`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -655,6 +731,36 @@ pub async fn brain_feedback_summary(workspace: String) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_decides_what_is_private() {
+        let vault = std::env::temp_dir().join(format!("prodigy-privacy-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Health")).unwrap();
+        std::fs::write(vault.join("Health/checkup.md"), "Results.\n").unwrap();
+        std::fs::write(vault.join("diary.md"), "---\ntitle: Diary\n---\nMine.\n").unwrap();
+
+        let s = privacy_set_folders(&vault, vec!["Health/".into(), "health".into()]).unwrap();
+        assert_eq!((s.exclude.clone(), s.in_folders, s.marked.len()), (vec!["Health".to_string()], 1, 0));
+
+        assert!(privacy_mark(&vault, "diary.md", true).unwrap());
+        let raw = std::fs::read_to_string(vault.join("diary.md")).unwrap();
+        assert_eq!(raw, "---\ntitle: Diary\nai: never\n---\nMine.\n");
+        assert_eq!(brain_core::privacy::summary(&vault).marked, vec!["diary.md"]);
+        assert!(!privacy_mark(&vault, "diary.md", false).unwrap());
+        assert_eq!(std::fs::read_to_string(vault.join("diary.md")).unwrap(), "---\ntitle: Diary\n---\nMine.\n");
+        // A note in an excluded folder stays private whatever its own mark says.
+        assert!(privacy_mark(&vault, "Health/checkup.md", false).unwrap());
+        assert!(privacy_mark(&vault, "../outside.md", true).is_err());
+
+        // The open note: by what the editor holds, or by where the file is.
+        assert!(note_private(Some(&vault), Some(&vault.join("diary.md")), "---\nai: never\n---\nunsaved"));
+        assert!(!note_private(Some(&vault), Some(&vault.join("diary.md")), "plain"));
+        assert!(note_private(Some(&vault), Some(&vault.join("Health/checkup.md")), "plain"));
+        assert!(note_private(None, None, "---\nai: never\n---\n"));
+        assert!(!note_private(None, None, "plain"));
+        let _ = std::fs::remove_dir_all(&vault);
+    }
 
     #[test]
     fn a_folder_is_tried_before_it_is_called_writable() {
@@ -795,7 +901,11 @@ mod tests {
 
         // Outside the vault, and not offered to agents under any name.
         assert!(give_feedback(&vault, "../outside.md", "done").is_err());
-        for name in ["brain_feedback", "give_feedback", "feedback", "create_goal", "brain_create_goal", "save_profile"] {
+        for name in [
+            "brain_feedback", "give_feedback", "feedback", "create_goal", "brain_create_goal", "save_profile",
+            // What is private is the user's to say, never an agent's.
+            "brain_privacy_set_folders", "privacy_set_folders", "brain_privacy_mark", "privacy_mark", "set_privacy",
+        ] {
             assert!(dispatch(&vault, name, &json!({})).is_none(), "{name} must not be an agent tool");
             assert!(descriptor(name).is_none());
         }

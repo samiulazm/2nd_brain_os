@@ -168,11 +168,17 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
     // switch) is dropped. The time recorded is now, not when the event
     // happened, so changes that piled up during a long run start their
     // settle time fresh.
+    // Read once a tick: the folder list may have changed.
+    let guard = brain_core::privacy::Guard::new(&vault);
     for abs in drain_dirty() {
         let Ok(rel) = vault_relative(&vault, &abs.to_string_lossy()) else {
             continue;
         };
         if !on_change::is_candidate(&rel) {
+            continue;
+        }
+        // A private note never enters the ledger: no agent runs on it.
+        if !guard.allows(&abs) {
             continue;
         }
         for recipe in &on_change_recipes {
@@ -223,6 +229,9 @@ async fn tick(app: &AppHandle, dir: &Path, loaded: &mut Option<Loaded>) {
             .is_some_and(|r| on_change::is_candidate(&rel) && (scanned || matches(r, &rel)))
             && abs.is_file();
         match recipe {
+            // Made private since it was queued: drop it, and record nothing
+            // about its content.
+            Some(_) if still_wanted && !guard.allows(&abs) => current.ledger.forget(&slug, &rel),
             Some(recipe) if still_wanted => match std::fs::read(&abs) {
                 // Locked or half-written. Look again after the settle time.
                 Err(_) => current.ledger.defer(&slug, &rel, now),
@@ -375,8 +384,10 @@ fn scan_in_a_hurry() -> bool {
 }
 
 /// Every note a scan could look at: Markdown outside `brain/` and
-/// dot-folders, with its size and age. Reads no file contents.
+/// dot-folders, with its size and age. Private notes are not among them.
+/// Reads no more of a file than its front matter.
 fn scan_candidates(vault: &Path) -> Vec<Candidate> {
+    let guard = brain_core::privacy::Guard::new(vault);
     walkdir::WalkDir::new(vault)
         .max_depth(16)
         .into_iter()
@@ -393,7 +404,7 @@ fn scan_candidates(vault: &Path) -> Vec<Candidate> {
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
             let rel = vault_relative(vault, &e.path().to_string_lossy()).ok()?;
-            if !on_change::is_candidate(&rel) {
+            if !on_change::is_candidate(&rel) || !guard.allows(e.path()) {
                 return None;
             }
             let meta = e.metadata().ok()?;

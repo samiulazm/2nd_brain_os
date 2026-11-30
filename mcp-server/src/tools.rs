@@ -26,6 +26,7 @@ use tokio::process::Command as AsyncCommand;
 use tracing::debug;
 
 use brain_core::memory;
+use brain_core::privacy;
 use crate::safety;
 use crate::trace_reader;
 use crate::workspace::{self, BacklinkRef, HeadingRef, NoteMeta, TagCount};
@@ -590,7 +591,7 @@ impl SoloMdServer {
         };
 
         let mut metas: Vec<NoteMeta> = Vec::new();
-        for path in workspace::walk_markdown_files(&folder) {
+        for path in privacy::walk_in(workspace, &folder) {
             match workspace::scan_meta(&path) {
                 Ok(m) => metas.push(m),
                 Err(e) => debug!("scan_meta failed for {}: {}", path.display(), e),
@@ -620,6 +621,7 @@ impl SoloMdServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let path = safety::resolve_in(workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(workspace, &path)?;
         let note = workspace::read_full(&path)
             .map_err(|e| McpError::internal_error(e, None))?;
         Ok(CallToolResult::success(vec![
@@ -643,12 +645,15 @@ impl SoloMdServer {
         let mode = args.0.mode.as_deref().unwrap_or("literal");
         let limit = args.0.limit.unwrap_or(200).min(1000) as usize;
         let regex = matches!(mode, "regex");
-        let hits = if has_rg().await {
+        let mut hits = if has_rg().await {
             search_with_rg(workspace, &args.0.query, regex, limit).await
         } else {
             search_native(workspace, &args.0.query, regex, limit)
         }
         .map_err(|e| McpError::internal_error(e, None))?;
+        // ripgrep knows nothing of private notes: drop what it found in them.
+        let guard = privacy::Guard::new(workspace);
+        hits.retain(|h| guard.allows(Path::new(&h.path)));
         Ok(CallToolResult::success(vec![
             Content::json(serde_json::json!({ "hits": hits, "count": hits.len() }))
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?
@@ -672,7 +677,7 @@ impl SoloMdServer {
             return Err(McpError::invalid_params("note_name must not be empty", None));
         }
         let mut out: Vec<BacklinkRef> = Vec::new();
-        for path in workspace::walk_markdown_files(workspace) {
+        for path in privacy::walk(workspace) {
             let note = match workspace::read_full(&path) {
                 Ok(n) => n,
                 Err(_) => continue,
@@ -714,7 +719,7 @@ impl SoloMdServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         use std::collections::HashMap;
         let mut by_tag: HashMap<String, (u32, Vec<String>)> = HashMap::new();
-        for path in workspace::walk_markdown_files(workspace) {
+        for path in privacy::walk(workspace) {
             let note = match workspace::read_full(&path) {
                 Ok(n) => n,
                 Err(_) => continue,
@@ -758,7 +763,7 @@ impl SoloMdServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let want_done = args.0.done;
         let mut out: Vec<serde_json::Value> = Vec::new();
-        for path in workspace::walk_markdown_files(workspace) {
+        for path in privacy::walk(workspace) {
             let note = match workspace::read_full(&path) {
                 Ok(n) => n,
                 Err(_) => continue,
@@ -795,6 +800,7 @@ impl SoloMdServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let path = safety::resolve_in(workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(workspace, &path)?;
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let (_fm, body) = workspace::split_front_matter(&raw);
@@ -838,6 +844,7 @@ impl SoloMdServer {
         }
         let (path, inside) = safety::resolve_new(workspace, &args.0.path)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(workspace, &path)?;
         if !inside {
             return Err(McpError::invalid_params(
                 format!("path {} escapes workspace {}", path.display(), workspace.display()),
@@ -1189,6 +1196,7 @@ impl SoloMdServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let path = safety::resolve_in(workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(workspace, &path)?;
         let result = memory::set_status(
             workspace,
             &path,
@@ -1218,6 +1226,7 @@ impl SoloMdServer {
             .to_path_buf();
         let path = safety::resolve_in(&workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(&workspace, &path)?;
         let limit = args.0.limit.unwrap_or(50).min(500) as usize;
         let commits = tokio::task::spawn_blocking(move || autogit_log_inner(&workspace, &path, limit))
             .await
@@ -1244,6 +1253,7 @@ impl SoloMdServer {
             .to_path_buf();
         let path = safety::resolve_in(&workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(&workspace, &path)?;
         let sha = args.0.sha.clone();
         let base = args.0.base.clone();
         let result = tokio::task::spawn_blocking(move || autogit_diff_inner(&workspace, &path, sha.as_deref(), base.as_deref()))
@@ -1278,6 +1288,7 @@ impl SoloMdServer {
             .to_path_buf();
         let path = safety::resolve_in(&workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(&workspace, &path)?;
         let sha = args.0.sha.clone();
         let path_str = path.to_string_lossy().to_string();
         let bytes = tokio::task::spawn_blocking(move || autogit_rollback_inner(&workspace, &path, &sha))
@@ -1332,6 +1343,7 @@ impl SoloMdServer {
             .to_path_buf();
         let path = safety::resolve_in(&workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(&workspace, &path)?;
         let json = tokio::task::spawn_blocking(move || share_url_inner(&workspace, &path))
             .await
             .map_err(|e| McpError::internal_error(format!("join: {e}"), None))?
@@ -1361,6 +1373,7 @@ impl SoloMdServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let path = safety::resolve_in(workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(workspace, &path)?;
         let mut existing = std::fs::read_to_string(&path)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         if !existing.ends_with('\n') && !existing.is_empty() {
@@ -1414,6 +1427,7 @@ impl SoloMdServer {
             .to_path_buf();
         let input_path = safety::resolve_in(&workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        not_private(&workspace, &input_path)?;
 
         let fmt = args.0.format.as_deref().unwrap_or("html").to_lowercase();
         if !matches!(fmt.as_str(), "html" | "md" | "txt" | "docx") {
@@ -1606,6 +1620,13 @@ async fn has_rg() -> bool {
         .unwrap_or(false)
 }
 
+/// A private note is answered as if it could not be read (see
+/// `brain_core::privacy`): `ai: never` in its front matter, or a folder
+/// listed in `.solomd/privacy.json`.
+fn not_private(workspace: &Path, path: &Path) -> Result<(), McpError> {
+    privacy::check(workspace, path).map_err(|e| McpError::invalid_params(e, None))
+}
+
 async fn search_with_rg(
     root: &std::path::Path,
     query: &str,
@@ -1703,7 +1724,7 @@ fn search_native(
     };
     let needle_lower = query.to_lowercase();
     let mut hits: Vec<SearchHit> = Vec::new();
-    'outer: for path in workspace::walk_markdown_files(root) {
+    'outer: for path in privacy::walk(root) {
         let raw = match std::fs::read_to_string(&path) {
             Ok(r) => r,
             Err(_) => continue,

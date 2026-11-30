@@ -1302,6 +1302,8 @@ export const ja: I18n = {
     writeBlockedBody: 'Your notes here can be read, but nothing can be written. Until that changes, the agents cannot be turned on and nothing they find can be saved.',
     writeBlockedWindows: 'On Windows the usual cause is "Controlled folder access", which protects Documents, Desktop and Pictures. You can allow Prodigy Brain in Windows Security: Virus & threat protection, Ransomware protection, "Allow an app through Controlled folder access". Or keep your notes in a folder outside those three.',
     writeBlockedRetry: 'Check again',
+    privateNotAttached: 'This note is private (ai: never), so it was not attached.',
+    privateNotSent: 'This note is private (ai: never, or in a folder kept away from AI). Nothing was sent.',
     setupHeading: 'Get set up',
     setupIntro: 'Three short steps. After them, the app reads your notes for promises and writes you a brief each morning.',
     setupHide: 'Hide this',

@@ -384,6 +384,10 @@ fn resolve_in_workspace(workspace: &Path, arg_path: &str) -> Result<PathBuf, Str
             workspace_canon.display()
         ));
     }
+    // (5) A private note (`ai: never`, or a folder kept away from AI) is
+    // not available to any tool, to read or to write. Checked here because
+    // every tool that takes a path comes through here.
+    brain_core::privacy::check(workspace, &resolved)?;
     Ok(resolved)
 }
 
@@ -668,6 +672,13 @@ fn walk_md_files(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         })
 }
 
+/// The Markdown files under `root` that a model may see: private notes
+/// are left out, so no tool that walks the vault can list or quote one.
+fn shareable_md_files(workspace: &Path, root: &Path) -> Vec<PathBuf> {
+    let guard = brain_core::privacy::Guard::new(workspace);
+    walk_md_files(root).filter(|p| guard.allows(p)).collect()
+}
+
 fn mtime_secs(path: &Path) -> u64 {
     fs::metadata(path)
         .ok()
@@ -695,7 +706,7 @@ fn tool_list_notes(workspace: &Path, args: &Value) -> Result<Value, String> {
     // unbalanced quotes / tab indent / etc. with no signal, making
     // "why aren't my tags showing up?" reports hard to diagnose.
     let mut frontmatter_errors: Vec<Value> = Vec::new();
-    for path in walk_md_files(&scan_root) {
+    for path in shareable_md_files(workspace, &scan_root) {
         if notes.len() >= limit {
             break;
         }
@@ -819,7 +830,7 @@ fn tool_search(workspace: &Path, args: &Value) -> Result<Value, String> {
         // regex-lite already in deps — compile and walk ourselves.
         let re = Regex::new(&query).map_err(|e| format!("bad regex: {e}"))?;
         let mut hits: Vec<Value> = Vec::new();
-        for path in walk_md_files(workspace) {
+        for path in shareable_md_files(workspace, workspace) {
             if hits.len() >= limit {
                 break;
             }
@@ -850,8 +861,10 @@ fn tool_search(workspace: &Path, args: &Value) -> Result<Value, String> {
         query,
         limit,
     )?;
+    let guard = brain_core::privacy::Guard::new(workspace);
     let arr: Vec<Value> = hits
         .iter()
+        .filter(|h| guard.allows(Path::new(&h.file)))
         .map(|h| json!({"file": h.file, "line": h.line, "snippet": h.snippet}))
         .collect();
     let count = arr.len();
@@ -865,7 +878,7 @@ fn tool_get_backlinks(workspace: &Path, args: &Value) -> Result<Value, String> {
         .ok_or("note_name: required")?
         .to_lowercase();
     let mut out: Vec<Value> = Vec::new();
-    for path in walk_md_files(workspace) {
+    for path in shareable_md_files(workspace, workspace) {
         let raw = match fs::read_to_string(&path) {
             Ok(r) => r,
             Err(_) => continue,
@@ -908,7 +921,7 @@ fn tool_list_tags(workspace: &Path, _args: &Value) -> Result<Value, String> {
     // see which files have broken YAML — those are the ones whose
     // front-matter `tags:` arrays were silently dropped.
     let mut frontmatter_errors: Vec<Value> = Vec::new();
-    for path in walk_md_files(workspace) {
+    for path in shareable_md_files(workspace, workspace) {
         let raw = match fs::read_to_string(&path) {
             Ok(r) => r,
             Err(_) => continue,
@@ -1311,6 +1324,53 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn a_private_note_is_out_of_reach_of_every_tool() {
+        let ws = make_workspace();
+        fs::write(
+            ws.join("daily/diary.md"),
+            "---\nai: never\n---\n# Diary\n\nNeedle about my health. See [[Welcome]].\n\n#hidden-tag\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws.join("Money")).unwrap();
+        fs::write(ws.join("Money/taxes.md"), "# Taxes\n\nNeedle in the return. See [[Welcome]].\n").unwrap();
+        brain_core::privacy::Privacy::of(vec!["money".into()]).save(&ws).unwrap();
+
+        for (tool, args) in [
+            ("list_notes", json!({})),
+            ("search", json!({"query": "Needle"})),
+            ("search", json!({"query": "Needle", "mode": "regex"})),
+            ("get_backlinks", json!({"note_name": "Welcome"})),
+            ("list_tags", json!({})),
+        ] {
+            let out = dispatch_tool_inner(&ws, tool, args).unwrap().to_string();
+            for leak in ["diary", "taxes", "my health", "in the return", "hidden-tag"] {
+                assert!(!out.contains(leak), "{tool} leaked {leak:?}: {out}");
+            }
+        }
+        // What is not private is still found.
+        let found = dispatch_tool_inner(&ws, "search", json!({"query": "Needle"})).unwrap().to_string();
+        assert!(found.contains("haystack"), "{found}");
+
+        for (tool, args) in [
+            ("read_note", json!({"path": "daily/diary.md"})),
+            ("read_note", json!({"path": "Money/taxes.md"})),
+            ("get_outline", json!({"path": "daily/diary.md"})),
+            ("append_to_note", json!({"path": "daily/diary.md", "content": "appended"})),
+            ("write_note", json!({"path": "Money/new.md", "content": "x"})),
+            ("write_note", json!({"path": "daily/diary.md", "content": "x", "allow_overwrite": true})),
+            ("list_notes", json!({"folder": "Money"})),
+        ] {
+            let err = dispatch_tool_inner(&ws, tool, args).unwrap_err();
+            assert!(err.contains("private"), "{tool}: {err}");
+            assert!(!err.contains("my health") && !err.contains("in the return"), "{tool}: {err}");
+        }
+        assert!(!ws.join("Money/new.md").exists());
+        assert!(fs::read_to_string(ws.join("daily/diary.md")).unwrap().contains("my health"));
+        assert!(!fs::read_to_string(ws.join("daily/diary.md")).unwrap().contains("appended"));
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

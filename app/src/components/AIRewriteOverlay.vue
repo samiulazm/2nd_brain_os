@@ -34,6 +34,8 @@ import {
   type AIRewriteAcceptDetail,
 } from '../lib/cm-ai-rewrite';
 import { useI18n } from '../i18n';
+import { useTabsStore } from '../stores/tabs';
+import { useWorkspaceStore } from '../stores/workspace';
 
 const { t } = useI18n();
 
@@ -261,6 +263,22 @@ async function startAction(a: AIAction): Promise<void> {
   });
   if (!range.value) {
     streamingError.value = 'No selection captured — close and re-select text.';
+    streaming.value = true;
+    sentBanner.value = false;
+    action.value = a;
+    return;
+  }
+  // A private note (`ai: never`, or a folder kept away from AI): nothing
+  // of it is sent, not even a selection. If the check cannot be made,
+  // nothing is sent either.
+  const openTab = useTabsStore().activeTab;
+  const isPrivate = await invoke<boolean>('brain_note_private', {
+    workspace: useWorkspaceStore().currentFolder ?? null,
+    path: openTab?.filePath ?? null,
+    text: openTab?.content ?? '',
+  }).catch(() => true);
+  if (isPrivate) {
+    streamingError.value = t('home.privateNotSent');
     streaming.value = true;
     sentBanner.value = false;
     action.value = a;

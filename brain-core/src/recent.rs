@@ -15,7 +15,6 @@ use std::time::UNIX_EPOCH;
 use serde::Serialize;
 
 use crate::memory;
-use crate::vault as workspace;
 
 /// How far back "lately" reaches.
 pub const RECENT_DAYS: i64 = 7;
@@ -50,7 +49,7 @@ pub struct Recent {
 pub fn recent_notes(workspace: &Path, now_secs: i64, days: i64, limit: usize) -> Recent {
     let window = days.max(0) * 86_400;
     let mut found: Vec<(i64, RecentNote)> = Vec::new();
-    for path in workspace::walk_markdown_files(workspace) {
+    for path in crate::privacy::walk(workspace) {
         let Ok(rel) = path.strip_prefix(workspace) else { continue };
         let rel = rel.to_string_lossy().replace('\\', "/");
         let top = rel.split('/').next().unwrap_or("");

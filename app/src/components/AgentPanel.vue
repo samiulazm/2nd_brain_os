@@ -105,12 +105,24 @@ function buildVaultContext(): string {
  * tab, or the tab is unsaved/empty. Truncates to ACTIVE_NOTE_CHAR_LIMIT to
  * keep prompts bounded.
  */
-function buildActiveNoteContext(): string {
+async function buildActiveNoteContext(): Promise<string> {
   if (!includeActiveNote.value) return '';
   const tab = tabs.activeTab;
   if (!tab || tab.language !== 'markdown') return '';
   const content = (tab.content || '').trim();
   if (!content) return '';
+  // A private note (`ai: never`, or a folder kept away from AI) is not
+  // attached, and the user is told so. If the check cannot be made, the
+  // note is not attached either.
+  const isPrivate = await invoke<boolean>('brain_note_private', {
+    workspace: workspace.currentFolder ?? null,
+    path: tab.filePath ?? null,
+    text: tab.content || '',
+  }).catch(() => true);
+  if (isPrivate) {
+    toasts.info(t('home.privateNotAttached'));
+    return '';
+  }
   const truncated =
     content.length > ACTIVE_NOTE_CHAR_LIMIT
       ? content.slice(0, ACTIVE_NOTE_CHAR_LIMIT) + '\n…(truncated)'
@@ -206,7 +218,7 @@ async function send() {
     .map((m) => ({ role: m.role, content: m.content }));
 
   const ctx = buildVaultContext();
-  const noteCtx = buildActiveNoteContext();
+  const noteCtx = await buildActiveNoteContext();
   const systemParts = [SYSTEM_PROMPT];
   if (ctx) systemParts.push(ctx);
   if (noteCtx) systemParts.push(noteCtx);

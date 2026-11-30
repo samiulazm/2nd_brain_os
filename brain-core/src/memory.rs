@@ -233,7 +233,7 @@ fn load_one(workspace: &Path, path: &Path) -> Option<MemoryObject> {
 
 /// Every memory object in the workspace, optionally narrowed to one kind.
 pub fn load_objects(workspace: &Path, kind: Option<&str>) -> Vec<MemoryObject> {
-    workspace::walk_markdown_files(workspace)
+    crate::privacy::walk(workspace).into_iter()
         .filter_map(|p| load_one(workspace, &p))
         .filter(|o| kind.is_none_or(|k| o.kind == k))
         .collect()
@@ -341,7 +341,7 @@ pub fn open_loops(workspace: &Path, today: i64, filter: &LoopFilter) -> Vec<Open
 
     // Checkboxes carry no person/goal, so a person or goal filter excludes them.
     if filter.include_tasks && filter.person.is_none() && filter.goal.is_none() {
-        for path in workspace::walk_markdown_files(workspace) {
+        for path in crate::privacy::walk(workspace).into_iter() {
             let Ok(raw) = std::fs::read_to_string(&path) else { continue };
             let rel = rel_of(workspace, &path);
             for task in workspace::extract_tasks(&raw) {
@@ -584,7 +584,7 @@ pub fn goal_context(workspace: &Path, today: i64, wanted: &str) -> Result<Value,
 
     // Notes that link to the goal with a wikilink — the supporting evidence.
     let mut linked: Vec<Value> = Vec::new();
-    for path in workspace::walk_markdown_files(workspace) {
+    for path in crate::privacy::walk(workspace).into_iter() {
         if path.to_string_lossy() == goal.path {
             continue;
         }
@@ -765,7 +765,7 @@ pub fn context_pack(
 
     // Evidence: the notes that talk about the topic most, title hits weighted.
     let mut ranked: Vec<(usize, u64, PathBuf, String, String)> = Vec::new();
-    for path in workspace::walk_markdown_files(workspace) {
+    for path in crate::privacy::walk(workspace).into_iter() {
         let Ok(raw) = std::fs::read_to_string(&path) else { continue };
         let (_, body) = workspace::split_front_matter(&raw);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -989,7 +989,7 @@ fn find_note(workspace: &Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     let mut by_stem: Option<PathBuf> = None;
-    for path in workspace::walk_markdown_files(workspace) {
+    for path in crate::privacy::walk(workspace).into_iter() {
         let rel = rel_of(workspace, &path).to_lowercase();
         let rel_no_ext = rel.rsplit_once('.').map(|(a, _)| a).unwrap_or(&rel);
         if rel_no_ext == wanted {
@@ -2098,6 +2098,36 @@ mod tests {
         assert!(goal_context(&v, today(), "brain/goals/launch-beta.md").is_ok());
         let err = goal_context(&v, today(), "world peace").unwrap_err();
         assert!(err.contains("Launch beta"), "error should list known goals: {err}");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_private_note_is_invisible_to_the_memory_tools() {
+        let v = vault("private");
+        put(&v, "Daily/open.md", "- [ ] Call the bank\nThe beta needs a pricing page.\n");
+        put(&v, "Daily/diary.md", "---\nai: never\n---\n- [ ] Book the clinic\nThe beta worries me more than I admit.\n");
+        put(&v, "Health/plan.md", "- [ ] Refill the prescription\nNotes about the beta and my sleep.\n");
+        put(&v, "brain/commitments/plain.md", "---\ntype: commitment\nstatus: open\n---\n# Send the deck\n");
+        put(&v, "brain/commitments/secret.md", "---\ntype: commitment\nstatus: open\nai: never\n---\n# Pay the lawyer\n");
+        crate::privacy::Privacy::of(vec!["Health".into()]).save(&v).unwrap();
+
+        let filter = LoopFilter { include_tasks: true, ..Default::default() };
+        let loops = open_loops(&v, today(), &filter);
+        let mut titles: Vec<&str> = loops.iter().map(|l| l.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["Call the bank", "Send the deck"]);
+
+        let pack = context_pack(&v, today(), "beta", None, 2000).unwrap();
+        let text = pack["pack"].as_str().unwrap();
+        assert!(text.contains("The beta needs a pricing page."), "{text}");
+        assert!(!text.contains("worries me") && !text.contains("my sleep"), "{text}");
+        let sources = pack["sources"].to_string();
+        assert!(!sources.contains("diary") && !sources.contains("Health"), "{sources}");
+
+        // A private note cannot be found by name, so nothing can be checked against it.
+        assert!(find_note(&v, "Daily/open").is_some());
+        assert!(find_note(&v, "Daily/diary").is_none());
+        assert!(find_note(&v, "plan").is_none());
         let _ = std::fs::remove_dir_all(&v);
     }
 
