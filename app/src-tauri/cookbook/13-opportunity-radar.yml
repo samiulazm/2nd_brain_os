@@ -1,0 +1,49 @@
+name: Opportunity radar
+trigger: schedule
+schedule: "0 7 * * *"
+allow-write: true
+write-cap: 5
+prompt: |
+  Today is {{date:YYYY-MM-DD}}. Look for opportunities the user is at risk
+  of losing.
+
+  1. Read the user's goals: list_notes under brain/goals/ and read each one.
+  2. Use autogit_log and list_notes to find notes under inbox/, daily/ and
+     meetings/ changed in the last 7 days, and read them.
+  3. In those notes, look for
+       - deadlines (grants, applications, offers, discounts, events),
+       - introductions someone offered to make,
+       - partnership or collaboration ideas,
+       - people who could help with a goal,
+       - the same idea coming up in several notes.
+  4. Call search under brain/opportunities/ for each one and skip anything
+     already recorded.
+
+  For each new opportunity, write one note to
+  brain/opportunities/<short-kebab-title>.md with exactly this shape:
+
+    ---
+    type: opportunity
+    title: "<the opportunity in one line>"
+    status: active
+    deadline: YYYY-MM-DD   # only if a real date is stated; else omit
+    value: 1-10            # upside if it works out
+    effort: 1-10           # work needed to act on it
+    goal: "[[Goal name]]"  # only if it clearly serves an existing goal
+    why: "<one sentence: why this matters to the user>"
+    next_action: "<the smallest concrete next step>"
+    source: "[[<source note name>]]"
+    confidence: 0.0-1.0
+    created: {{date:YYYY-MM-DD}}
+    ---
+
+    # <the opportunity in one line>
+
+    > <the sentence from the source note, quoted verbatim>
+
+  Rules:
+    - Record at most 5, the strongest first. A short list the user trusts
+      beats a long one they ignore.
+    - Never invent a deadline. Leave the field out instead.
+    - Link a goal only when the connection is obvious from the notes.
+    - If nothing qualifies, write nothing and say so.

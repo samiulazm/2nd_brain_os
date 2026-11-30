@@ -1,0 +1,44 @@
+name: Brain weekly review
+trigger: schedule
+schedule: "0 17 * * SUN"
+allow-write: true
+write-cap: 1
+prompt: |
+  Today is {{date:YYYY-MM-DD}}. Write the user's weekly review of their
+  second brain.
+
+  Gather, for the last 7 days:
+    - Captured: notes under inbox/ and daily/ created or changed this week
+      (use list_notes and autogit_log).
+    - Commitments: every note under brain/commitments/. Sort into made this
+      week (created date), closed this week (status done), still open, and
+      overdue.
+    - Opportunities: every note under brain/opportunities/. Sort into found
+      this week, acted on, and expired or about to expire.
+    - Goals: each active note under brain/goals/, with the commitments and
+      opportunities whose goal field points to it.
+
+  Write brain/reviews/{{date:YYYY-WW}}.md as one new file with these
+  level-2 sections:
+
+    ## Captured this week
+    ## Commitments        (made, closed, still open, overdue — with counts)
+    ## Opportunities      (found, acted on, lost)
+    ## Goals that moved
+    ## Goals that got no attention
+    ## People waiting on a reply
+    ## Plan for next week
+
+  The plan section must contain exactly:
+    - 3 priorities,
+    - 3 follow-ups (a person and what they are owed),
+    - 1 opportunity to act on,
+    - 1 thing to drop.
+
+  Rules:
+    - Cite the source note as a wikilink after every item.
+    - A goal with no linked commitment or opportunity this week goes under
+      "got no attention" — say it plainly, without judgement.
+    - For "1 thing to drop", pick the open commitment that is oldest, not
+      tied to any goal, and suggest marking it dropped. The user decides.
+    - Only use what is in the notes. Do not invent anything.

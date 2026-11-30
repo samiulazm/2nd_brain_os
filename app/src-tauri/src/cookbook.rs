@@ -76,6 +76,22 @@ const BUNDLED: &[Bundled] = &[
         file_stem: "11-tag-classifier",
         yaml: include_str!("../cookbook/11-tag-classifier.yml"),
     },
+    Bundled {
+        file_stem: "12-commitment-catcher",
+        yaml: include_str!("../cookbook/12-commitment-catcher.yml"),
+    },
+    Bundled {
+        file_stem: "13-opportunity-radar",
+        yaml: include_str!("../cookbook/13-opportunity-radar.yml"),
+    },
+    Bundled {
+        file_stem: "14-daily-brief",
+        yaml: include_str!("../cookbook/14-daily-brief.yml"),
+    },
+    Bundled {
+        file_stem: "15-brain-weekly-review",
+        yaml: include_str!("../cookbook/15-brain-weekly-review.yml"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]

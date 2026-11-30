@@ -1,6 +1,8 @@
 //! MCP tool definitions + handlers.
 //!
-//! All sixteen tools live here. The four that write to disk (`write_note`,
+//! All twenty-three tools live here: the sixteen note tools plus the seven
+//! Prodigy Brain memory tools backed by `memory.rs`. The ones that write to
+//! disk (`write_note`, `create_capture`, `create_commitment`, `set_memory_status`,
 //! `append_to_note`, `autogit_rollback`, `export_note`) are gated by
 //! `allow_write` — when false they return an error explaining how to enable
 //! them, and they are still listed so clients see consistent capabilities
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command as AsyncCommand;
 use tracing::debug;
 
+use crate::memory;
 use crate::safety;
 use crate::trace_reader;
 use crate::workspace::{self, BacklinkRef, HeadingRef, NoteMeta, TagCount};
@@ -242,6 +245,131 @@ pub struct AppendArgs {
     /// Text to append. A newline is added between existing content and the
     /// new text if the file does not already end with one.
     pub content: String,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Prodigy Brain memory tool args (see memory.rs for the note schema)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ListOpenLoopsArgs {
+    /// Only items due on or before this date (YYYY-MM-DD). Undated items are dropped.
+    #[serde(default)]
+    pub due_before: Option<String>,
+    /// Only commitments with this person (name, file stem or [[wikilink]]).
+    #[serde(default)]
+    pub person: Option<String>,
+    /// Only commitments serving this goal (title, file stem or [[wikilink]]).
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// Also include open Markdown checkboxes. Default false.
+    #[serde(default)]
+    pub include_tasks: Option<bool>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ListOpportunitiesArgs {
+    /// Drop opportunities scoring below this.
+    #[serde(default)]
+    pub score_min: Option<f64>,
+    /// Only opportunities whose deadline is on or before this date (YYYY-MM-DD).
+    #[serde(default)]
+    pub deadline_before: Option<String>,
+    /// Only opportunities serving this goal (title, file stem or [[wikilink]]).
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// Include opportunities whose deadline has passed. Default false.
+    #[serde(default)]
+    pub include_expired: Option<bool>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetGoalContextArgs {
+    /// The goal: its title, file stem, or workspace-relative path.
+    pub goal: String,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct BuildContextPackArgs {
+    /// What the pack is about, in a few words (e.g. "beta launch pricing").
+    pub topic: String,
+    /// What the pack will be used for; included at the top of the pack.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    /// Approximate size limit in tokens. Default 2000, max 50000.
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct CreateCaptureArgs {
+    /// The thought, link or snippet to save.
+    pub content: String,
+    /// Optional title. Defaults to the first line of the content.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Where it came from (a URL, an app, a person).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Optional tags, with or without the leading `#`.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct CreateCommitmentArgs {
+    /// The commitment in one line, e.g. "Send the deck to Anna".
+    pub title: String,
+    /// Due date, YYYY-MM-DD.
+    #[serde(default)]
+    pub due: Option<String>,
+    /// Who it was promised to or is owed by (a person note name).
+    #[serde(default)]
+    pub person: Option<String>,
+    /// The goal it serves (a goal note name).
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// The note the commitment was found in.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Extra context to put in the note body.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// 0-1. Use less than 1 when the commitment was inferred, not stated.
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct SetMemoryStatusArgs {
+    /// Path to the commitment, opportunity or goal note.
+    pub path: String,
+    /// The new status. Valid values depend on the note's type.
+    pub status: String,
+    /// Required when status is `snoozed`: the date it should come back (YYYY-MM-DD).
+    #[serde(default)]
+    pub snooze_until: Option<String>,
     /// Workspace selector — alias or absolute path. Default = first workspace.
     #[serde(default)]
     pub workspace: Option<String>,
@@ -682,6 +810,240 @@ impl SoloMdServer {
         ]))
     }
 
+    // ---- Prodigy Brain memory tools (see memory.rs) ----------------------
+
+    /// Open commitments and (optionally) open checkboxes, soonest first.
+    #[tool(
+        name = "list_open_loops",
+        description = "List what the user has promised or left unfinished: every commitment note (front matter `type: commitment`) that is still open, plus open Markdown checkboxes when `include_tasks` is true. Each item has its title, workspace-relative path, due date, days_until_due, an `overdue` flag, and the person and goal it belongs to. Sorted soonest-due first, undated last. Filter with `due_before` (YYYY-MM-DD, drops undated items), `person` or `goal` (name, file stem or [[wikilink]]). Use this before planning a day or week, or when asked \"what am I forgetting?\"."
+    )]
+    pub async fn list_open_loops(
+        &self,
+        args: Parameters<ListOpenLoopsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        if let Some(d) = args.0.due_before.as_deref() {
+            if memory::parse_date(d).is_none() {
+                return Err(McpError::invalid_params(
+                    format!("due_before must be YYYY-MM-DD, got {d:?}"),
+                    None,
+                ));
+            }
+        }
+        let today = memory::today_days();
+        let loops = memory::open_loops(
+            workspace,
+            today,
+            &memory::LoopFilter {
+                due_before: args.0.due_before.as_deref(),
+                person: args.0.person.as_deref(),
+                goal: args.0.goal.as_deref(),
+                include_tasks: args.0.include_tasks.unwrap_or(false),
+            },
+        );
+        let overdue = loops.iter().filter(|l| l.overdue).count();
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({
+                "today": memory::format_date(today),
+                "count": loops.len(),
+                "overdue": overdue,
+                "open_loops": loops,
+            }))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Live opportunities ranked by value, effort and time pressure.
+    #[tool(
+        name = "list_opportunities",
+        description = "List live opportunity notes (front matter `type: opportunity`) ranked best-first. Each has a transparent `score` = value - effort/2 + urgency, where value and effort are 1-10 from the note (default 5) and urgency is +3/+2/+1 when the deadline is within 3/7/14 days. Also returns deadline, days_left, the goal it serves, why it matters and the next action. Expired, dismissed and acted-on opportunities are hidden unless `include_expired` is true. Filter with `score_min`, `deadline_before` (YYYY-MM-DD) or `goal`."
+    )]
+    pub async fn list_opportunities(
+        &self,
+        args: Parameters<ListOpportunitiesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        if let Some(d) = args.0.deadline_before.as_deref() {
+            if memory::parse_date(d).is_none() {
+                return Err(McpError::invalid_params(
+                    format!("deadline_before must be YYYY-MM-DD, got {d:?}"),
+                    None,
+                ));
+            }
+        }
+        let today = memory::today_days();
+        let opps = memory::opportunities(
+            workspace,
+            today,
+            &memory::OpportunityFilter {
+                score_min: args.0.score_min,
+                deadline_before: args.0.deadline_before.as_deref(),
+                goal: args.0.goal.as_deref(),
+                include_expired: args.0.include_expired.unwrap_or(false),
+            },
+        );
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({
+                "today": memory::format_date(today),
+                "count": opps.len(),
+                "opportunities": opps,
+            }))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Everything attached to one goal.
+    #[tool(
+        name = "get_goal_context",
+        description = "Return one goal (front matter `type: goal`) with everything attached to it: the goal note's why, horizon and content, the open commitments and opportunities whose `goal` field points at it, and the notes that wikilink to it. Identify the goal by title, file stem or workspace-relative path. If nothing matches, the error lists the goals that exist."
+    )]
+    pub async fn get_goal_context(
+        &self,
+        args: Parameters<GetGoalContextArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let ctx = memory::goal_context(workspace, memory::today_days(), &args.0.goal)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::success(vec![
+            Content::json(ctx).map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Compact, source-cited bundle about a topic.
+    #[tool(
+        name = "build_context_pack",
+        description = "Assemble a compact Markdown briefing about `topic` from the vault, sized to `token_budget` (approximate, default 2000, max 50000). It contains related goals, open commitments and opportunities that mention the topic, then excerpts from the notes that discuss it most, each with its source path. Use it to hand another model the right memory without dumping the whole vault. Returns the pack text, the list of source paths, and counts including how many matching notes did not fit."
+    )]
+    pub async fn build_context_pack(
+        &self,
+        args: Parameters<BuildContextPackArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let pack = memory::context_pack(
+            workspace,
+            memory::today_days(),
+            &args.0.topic,
+            args.0.purpose.as_deref(),
+            args.0.token_budget.unwrap_or(2000) as usize,
+        )
+        .map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::success(vec![
+            Content::json(pack).map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Save a raw thought to the inbox. Gated by `--allow-write`.
+    #[tool(
+        name = "create_capture",
+        description = "Save a quick thought, link or snippet as a new note in the workspace `inbox/` folder (front matter `inbox: true`) for later triage. Requires --allow-write. Never overwrites: a name clash gets a numeric suffix. Returns the new note's workspace-relative path."
+    )]
+    pub async fn create_capture(
+        &self,
+        args: Parameters<CreateCaptureArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !self.inner.allow_write {
+            return Err(McpError::invalid_request(
+                "create_capture is disabled. Restart solomd-mcp with --allow-write to enable it.",
+                None,
+            ));
+        }
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let tags = args.0.tags.clone().unwrap_or_default();
+        let path = memory::create_capture(
+            workspace,
+            &memory::NewCapture {
+                content: &args.0.content,
+                title: args.0.title.as_deref(),
+                source: args.0.source.as_deref(),
+                tags: &tags,
+            },
+        )
+        .map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({ "ok": true, "path": path }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Record a promise as a commitment note. Gated by `--allow-write`.
+    #[tool(
+        name = "create_commitment",
+        description = "Record something the user promised or is waiting on as a commitment note under `brain/commitments/` (front matter `type: commitment`, `status: open`). Requires --allow-write. Pass `due` as YYYY-MM-DD, and `person`, `goal` and `source` as note names so they become wikilinks. Set `confidence` (0-1) below 1 when the commitment was inferred rather than stated. Never overwrites an existing note."
+    )]
+    pub async fn create_commitment(
+        &self,
+        args: Parameters<CreateCommitmentArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !self.inner.allow_write {
+            return Err(McpError::invalid_request(
+                "create_commitment is disabled. Restart solomd-mcp with --allow-write to enable it.",
+                None,
+            ));
+        }
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let path = memory::create_commitment(
+            workspace,
+            &memory::NewCommitment {
+                title: &args.0.title,
+                due: args.0.due.as_deref(),
+                person: args.0.person.as_deref(),
+                goal: args.0.goal.as_deref(),
+                source: args.0.source.as_deref(),
+                notes: args.0.notes.as_deref(),
+                confidence: args.0.confidence,
+            },
+        )
+        .map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({ "ok": true, "path": path }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Mark a memory object done, dropped, snoozed, … Gated by `--allow-write`.
+    #[tool(
+        name = "set_memory_status",
+        description = "Change the `status` of a commitment, opportunity or goal note in place, leaving the rest of the note untouched. Requires --allow-write. Commitments: open, waiting, snoozed, done, dropped. Opportunities: active, snoozed, acted, expired, dismissed. Goals: active, paused, done. `snoozed` needs `snooze_until` (YYYY-MM-DD); the item comes back on that date. Use this when the user says something is done, no longer wanted, or should come back later."
+    )]
+    pub async fn set_memory_status(
+        &self,
+        args: Parameters<SetMemoryStatusArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !self.inner.allow_write {
+            return Err(McpError::invalid_request(
+                "set_memory_status is disabled. Restart solomd-mcp with --allow-write to enable it.",
+                None,
+            ));
+        }
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let path = safety::resolve_in(workspace, &args.0.path, true)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let result = memory::set_status(
+            workspace,
+            &path,
+            &args.0.status,
+            args.0.snooze_until.as_deref(),
+        )
+        .map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::success(vec![
+            Content::json(result).map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
     // ---- v3.1 SoloMD-only tools (autogit / sync / share) -----------------
 
     /// List per-note commit history from SoloMD's AutoGit repo.
@@ -1061,9 +1423,13 @@ impl ServerHandler for SoloMdServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(implementation)
             .with_instructions(format!(
-                "Read and (optionally) write SoloMD Markdown notes vaults. \
+                "Read and (optionally) write a Prodigy Brain Markdown notes vault. \
                  Tools are read-only by default; restart with --allow-write to expose \
-                 write_note + append_to_note + autogit_rollback + export_note. {workspace_blurb}"
+                 write_note + append_to_note + autogit_rollback + export_note + \
+                 create_capture + create_commitment + set_memory_status. \
+                 Memory tools read notes typed in front matter \
+                 (type: commitment | opportunity | goal | person): list_open_loops, \
+                 list_opportunities, get_goal_context, build_context_pack. {workspace_blurb}"
             ))
     }
 }

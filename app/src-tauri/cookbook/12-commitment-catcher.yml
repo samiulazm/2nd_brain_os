@@ -1,0 +1,43 @@
+name: Commitment catcher
+trigger: on-save
+match: "{daily,inbox,meetings}/**/*.md"
+allow-write: true
+write-cap: 5
+prompt: |
+  The user just saved {{path}}. Today is {{date:YYYY-MM-DD}}.
+
+  Read the note and find commitments: things the user promised to do, or
+  things someone else promised the user. Look for
+    - direct promises ("I'll send the deck tomorrow"),
+    - implied promises ("let me check and get back to you"),
+    - waiting-on items ("Anna will send the contract"),
+    - dated requests and meeting follow-ups.
+  Ignore vague intentions with no owner and no action, and anything
+  already ticked off.
+
+  Before writing, call search for each commitment's key words under
+  brain/commitments/ and skip any that is already recorded.
+
+  For each new commitment, write one note to
+  brain/commitments/<short-kebab-title>.md with exactly this shape:
+
+    ---
+    type: commitment
+    title: "<the commitment in one line>"
+    status: open          # use `waiting` when the other person owes the user
+    due: YYYY-MM-DD       # only if a date is stated or clearly implied; else omit
+    person: "[[Name]]"    # only if a person is named; else omit
+    source: "[[<name of the saved note, without .md>]]"
+    confidence: 0.0-1.0   # 0.9+ when stated outright, 0.5-0.7 when inferred
+    created: {{date:YYYY-MM-DD}}
+    ---
+
+    # <the commitment in one line>
+
+    > <the sentence from the source note, quoted verbatim>
+
+  Rules:
+    - Never invent a due date or a person. Leave the field out instead.
+    - Work out relative dates ("tomorrow", "Friday") from today's date.
+    - Quote the source sentence exactly so the user can check your reading.
+    - If the note has no commitments, write nothing and say so.

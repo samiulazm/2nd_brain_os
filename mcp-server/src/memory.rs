@@ -1,0 +1,1276 @@
+//! Prodigy Brain memory layer.
+//!
+//! The vault stays plain Markdown. A note becomes a *memory object* by
+//! declaring a `type` in its front matter:
+//!
+//! ```yaml
+//! ---
+//! type: commitment        # commitment | opportunity | goal | person
+//! status: open
+//! due: 2026-12-05
+//! person: "[[Anna]]"
+//! goal: "[[Launch beta]]"
+//! source: "[[2026-11-30 call notes]]"
+//! confidence: 0.8
+//! ---
+//! ```
+//!
+//! Objects can live anywhere in the vault; the tools that create them write
+//! under `brain/<kind>s/`. Everything here is pure file reading plus small,
+//! explicit writes, so the user can always open, edit or delete the notes by
+//! hand and the tools keep working.
+//!
+//! Field reference (all optional unless noted):
+//!
+//! | kind        | fields                                                              |
+//! |-------------|---------------------------------------------------------------------|
+//! | commitment  | status (open/waiting/snoozed/done/dropped), due, person, goal,      |
+//! |             | source, confidence, snooze_until                                    |
+//! | opportunity | status (active/snoozed/acted/expired/dismissed), deadline, value    |
+//! |             | (1-10), effort (1-10), goal, why, next_action, source, confidence,  |
+//! |             | snooze_until                                                        |
+//! | goal        | status (active/paused/done), horizon, why                           |
+//! | person      | last_contact                                                        |
+//!
+//! Dates are ISO `YYYY-MM-DD`, compared as calendar days in UTC.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use once_cell::sync::Lazy;
+use regex_lite::Regex;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::workspace;
+
+/// Folder (relative to the workspace) that the write tools create objects in.
+pub const BRAIN_DIR: &str = "brain";
+/// Folder quick captures land in; matches the desktop app's capture endpoint.
+pub const INBOX_DIR: &str = "inbox";
+
+pub const KINDS: &[&str] = &["commitment", "opportunity", "goal", "person"];
+
+// ---------------------------------------------------------------------------
+// Dates (no chrono dependency: civil-from-days, Howard Hinnant's algorithm)
+// ---------------------------------------------------------------------------
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Days since the Unix epoch for an ISO date. Accepts a longer string as long
+/// as it starts with `YYYY-MM-DD` (so `2026-12-05T09:00` works).
+pub fn parse_date(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+pub fn format_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Today's date in UTC, as days since the epoch.
+pub fn today_days() -> i64 {
+    (now_secs() / 86_400) as i64
+}
+
+// ---------------------------------------------------------------------------
+// Front-matter helpers
+// ---------------------------------------------------------------------------
+
+/// Strip wikilink brackets and an alias: `[[Anna|A.]]` -> `Anna`.
+pub fn strip_link(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("[[").unwrap_or(t);
+    let t = t.strip_suffix("]]").unwrap_or(t);
+    let t = t.split('|').next().unwrap_or(t);
+    let t = t.split('#').next().unwrap_or(t);
+    t.trim().to_string()
+}
+
+/// A front-matter value as text. Scalars only; lists and maps return `None`.
+pub fn fm_str(fm: &Value, key: &str) -> Option<String> {
+    match fm.get(key)? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn fm_num(fm: &Value, key: &str) -> Option<f64> {
+    match fm.get(key)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Case-insensitive match of a reference (`[[Launch beta]]`, `launch-beta`,
+/// a file stem or a title) against a filter the caller typed.
+fn ref_matches(reference: Option<&str>, wanted: &str) -> bool {
+    let Some(r) = reference else { return false };
+    norm(&strip_link(r)) == norm(&strip_link(wanted))
+}
+
+fn norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Loading objects
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryObject {
+    pub path: String,
+    /// Workspace-relative, forward slashes — stable across machines.
+    pub rel_path: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub summary: String,
+    pub frontmatter: Value,
+    pub mtime: u64,
+    #[serde(skip)]
+    pub stem: String,
+    #[serde(skip)]
+    pub body: String,
+}
+
+fn rel_of(workspace: &Path, path: &Path) -> String {
+    let canon_ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canon
+        .strip_prefix(&canon_ws)
+        .unwrap_or(&canon)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn load_one(workspace: &Path, path: &Path) -> Option<MemoryObject> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (fm_raw, body) = workspace::split_front_matter(&raw);
+    let fm: Value = serde_yaml::from_str(&fm_raw?).ok()?;
+    let kind = fm_str(&fm, "type")?.to_lowercase();
+    if !KINDS.contains(&kind.as_str()) {
+        return None;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let headings = workspace::extract_headings(body);
+    let title = workspace::extract_title(&fm, &headings)
+        .map(|h| h.text)
+        .unwrap_or_else(|| stem.clone());
+    let mtime = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(MemoryObject {
+        path: path.to_string_lossy().to_string(),
+        rel_path: rel_of(workspace, path),
+        status: fm_str(&fm, "status").unwrap_or_default().to_lowercase(),
+        summary: workspace::extract_summary(body),
+        kind,
+        title,
+        frontmatter: fm,
+        mtime,
+        stem,
+        body: body.to_string(),
+    })
+}
+
+/// Every memory object in the workspace, optionally narrowed to one kind.
+pub fn load_objects(workspace: &Path, kind: Option<&str>) -> Vec<MemoryObject> {
+    workspace::walk_markdown_files(workspace)
+        .filter_map(|p| load_one(workspace, &p))
+        .filter(|o| kind.is_none_or(|k| o.kind == k))
+        .collect()
+}
+
+/// A snoozed object counts as live again once its `snooze_until` has passed.
+fn snooze_over(fm: &Value, today: i64) -> bool {
+    match fm_str(fm, "snooze_until").as_deref().and_then(parse_date) {
+        Some(until) => until <= today,
+        None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open loops
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenLoop {
+    /// `commitment` (a typed note) or `task` (a Markdown checkbox).
+    pub kind: String,
+    pub title: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_until_due: Option<i64>,
+    pub overdue: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub struct LoopFilter<'a> {
+    pub due_before: Option<&'a str>,
+    pub person: Option<&'a str>,
+    pub goal: Option<&'a str>,
+    pub include_tasks: bool,
+}
+
+/// A due date written inline in a checkbox: `due: 2026-12-05`, `due 2026-12-05`
+/// or the Obsidian Tasks calendar emoji.
+fn task_due(text: &str) -> Option<String> {
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:\bdue[:\s]\s*|\x{1F4C5}\s*)(\d{4}-\d{2}-\d{2})").expect("task due regex")
+    });
+    RE.captures(text).map(|c| c[1].to_string())
+}
+
+fn commitment_is_open(o: &MemoryObject, today: i64) -> bool {
+    match o.status.as_str() {
+        "" | "open" | "waiting" | "active" => true,
+        "snoozed" => snooze_over(&o.frontmatter, today),
+        _ => false,
+    }
+}
+
+pub fn open_loops(workspace: &Path, today: i64, filter: &LoopFilter) -> Vec<OpenLoop> {
+    let cutoff = filter.due_before.and_then(parse_date);
+    let mut out: Vec<OpenLoop> = Vec::new();
+
+    for o in load_objects(workspace, Some("commitment")) {
+        if !commitment_is_open(&o, today) {
+            continue;
+        }
+        let person = fm_str(&o.frontmatter, "person");
+        let goal = fm_str(&o.frontmatter, "goal");
+        if filter.person.is_some_and(|p| !ref_matches(person.as_deref(), p)) {
+            continue;
+        }
+        if filter.goal.is_some_and(|g| !ref_matches(goal.as_deref(), g)) {
+            continue;
+        }
+        let due = fm_str(&o.frontmatter, "due");
+        let due_days = due.as_deref().and_then(parse_date);
+        if let Some(c) = cutoff {
+            if due_days.is_none_or(|d| d > c) {
+                continue;
+            }
+        }
+        out.push(OpenLoop {
+            kind: "commitment".into(),
+            title: o.title.clone(),
+            path: o.rel_path.clone(),
+            line: None,
+            status: if o.status.is_empty() { "open".into() } else { o.status.clone() },
+            days_until_due: due_days.map(|d| d - today),
+            overdue: due_days.is_some_and(|d| d < today),
+            due,
+            person: person.map(|p| strip_link(&p)),
+            goal: goal.map(|g| strip_link(&g)),
+            source: fm_str(&o.frontmatter, "source").map(|s| strip_link(&s)),
+            confidence: fm_num(&o.frontmatter, "confidence"),
+        });
+    }
+
+    // Checkboxes carry no person/goal, so a person or goal filter excludes them.
+    if filter.include_tasks && filter.person.is_none() && filter.goal.is_none() {
+        for path in workspace::walk_markdown_files(workspace) {
+            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+            let rel = rel_of(workspace, &path);
+            for task in workspace::extract_tasks(&raw) {
+                if task.done {
+                    continue;
+                }
+                let due = task_due(&task.text);
+                let due_days = due.as_deref().and_then(parse_date);
+                if let Some(c) = cutoff {
+                    if due_days.is_none_or(|d| d > c) {
+                        continue;
+                    }
+                }
+                out.push(OpenLoop {
+                    kind: "task".into(),
+                    title: task.text,
+                    path: rel.clone(),
+                    line: Some(task.line),
+                    status: "open".into(),
+                    days_until_due: due_days.map(|d| d - today),
+                    overdue: due_days.is_some_and(|d| d < today),
+                    due,
+                    person: None,
+                    goal: None,
+                    source: None,
+                    confidence: None,
+                });
+            }
+        }
+    }
+
+    // Soonest first; undated items last; commitments before tasks on a tie.
+    out.sort_by(|a, b| {
+        let key = |l: &OpenLoop| (l.days_until_due.unwrap_or(i64::MAX), l.kind == "task");
+        key(a).cmp(&key(b)).then_with(|| a.title.cmp(&b.title))
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Opportunities
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Opportunity {
+    pub title: String,
+    pub path: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_left: Option<i64>,
+    pub expired: bool,
+    pub value: f64,
+    pub effort: f64,
+    pub urgency: f64,
+    /// `value - effort / 2 + urgency`. Higher is better; shown so the ranking
+    /// can be explained to the user rather than taken on trust.
+    pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub struct OpportunityFilter<'a> {
+    pub score_min: Option<f64>,
+    pub deadline_before: Option<&'a str>,
+    pub goal: Option<&'a str>,
+    pub include_expired: bool,
+}
+
+/// Time pressure bonus: the closer the deadline, the higher the bump.
+fn urgency_for(days_left: Option<i64>) -> f64 {
+    match days_left {
+        Some(d) if d <= 3 => 3.0,
+        Some(d) if d <= 7 => 2.0,
+        Some(d) if d <= 14 => 1.0,
+        _ => 0.0,
+    }
+}
+
+pub fn opportunities(workspace: &Path, today: i64, filter: &OpportunityFilter) -> Vec<Opportunity> {
+    let cutoff = filter.deadline_before.and_then(parse_date);
+    let mut out: Vec<Opportunity> = Vec::new();
+    for o in load_objects(workspace, Some("opportunity")) {
+        let live = match o.status.as_str() {
+            "" | "active" | "new" | "open" => true,
+            "snoozed" => snooze_over(&o.frontmatter, today),
+            _ => false,
+        };
+        if !live {
+            continue;
+        }
+        let goal = fm_str(&o.frontmatter, "goal");
+        if filter.goal.is_some_and(|g| !ref_matches(goal.as_deref(), g)) {
+            continue;
+        }
+        let deadline = fm_str(&o.frontmatter, "deadline");
+        let deadline_days = deadline.as_deref().and_then(parse_date);
+        let days_left = deadline_days.map(|d| d - today);
+        let expired = days_left.is_some_and(|d| d < 0);
+        if expired && !filter.include_expired {
+            continue;
+        }
+        if let Some(c) = cutoff {
+            if deadline_days.is_none_or(|d| d > c) {
+                continue;
+            }
+        }
+        let value = fm_num(&o.frontmatter, "value").unwrap_or(5.0).clamp(0.0, 10.0);
+        let effort = fm_num(&o.frontmatter, "effort").unwrap_or(5.0).clamp(0.0, 10.0);
+        let urgency = if expired { 0.0 } else { urgency_for(days_left) };
+        let score = ((value - effort / 2.0 + urgency) * 10.0).round() / 10.0;
+        if filter.score_min.is_some_and(|m| score < m) {
+            continue;
+        }
+        out.push(Opportunity {
+            title: o.title.clone(),
+            path: o.rel_path.clone(),
+            status: if o.status.is_empty() { "active".into() } else { o.status.clone() },
+            deadline,
+            days_left,
+            expired,
+            value,
+            effort,
+            urgency,
+            score,
+            goal: goal.map(|g| strip_link(&g)),
+            why: fm_str(&o.frontmatter, "why").or_else(|| {
+                if o.summary.is_empty() { None } else { Some(o.summary.clone()) }
+            }),
+            next_action: fm_str(&o.frontmatter, "next_action"),
+            source: fm_str(&o.frontmatter, "source").map(|s| strip_link(&s)),
+            confidence: fm_num(&o.frontmatter, "confidence"),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.days_left.unwrap_or(i64::MAX).cmp(&b.days_left.unwrap_or(i64::MAX)))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Goal context
+// ---------------------------------------------------------------------------
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push_str("\n…[truncated]");
+    out
+}
+
+/// Find a goal by workspace-relative path, file stem or title.
+fn find_goal(goals: &[MemoryObject], wanted: &str) -> Option<usize> {
+    let w = wanted.trim().replace('\\', "/");
+    goals
+        .iter()
+        .position(|g| g.rel_path.eq_ignore_ascii_case(&w))
+        .or_else(|| {
+            let n = norm(&strip_link(wanted));
+            goals.iter().position(|g| norm(&g.stem) == n || norm(&g.title) == n)
+        })
+}
+
+pub fn goal_context(workspace: &Path, today: i64, wanted: &str) -> Result<Value, String> {
+    let goals = load_objects(workspace, Some("goal"));
+    let Some(idx) = find_goal(&goals, wanted) else {
+        let known: Vec<&str> = goals.iter().map(|g| g.title.as_str()).collect();
+        return Err(if known.is_empty() {
+            "no goal notes found. Create a note with `type: goal` in its front matter.".to_string()
+        } else {
+            format!("no goal matches {wanted:?}. Known goals: {}", known.join(", "))
+        });
+    };
+    let goal = &goals[idx];
+    let matches_goal = |reference: Option<String>| {
+        reference.is_some_and(|r| {
+            let n = norm(&strip_link(&r));
+            n == norm(&goal.stem) || n == norm(&goal.title)
+        })
+    };
+
+    let commitments: Vec<OpenLoop> = open_loops(workspace, today, &LoopFilter::default())
+        .into_iter()
+        .filter(|l| matches_goal(l.goal.clone()))
+        .collect();
+    let opps: Vec<Opportunity> = opportunities(
+        workspace,
+        today,
+        &OpportunityFilter { include_expired: true, ..Default::default() },
+    )
+    .into_iter()
+    .filter(|o| matches_goal(o.goal.clone()))
+    .collect();
+
+    // Notes that link to the goal with a wikilink — the supporting evidence.
+    let mut linked: Vec<Value> = Vec::new();
+    for path in workspace::walk_markdown_files(workspace) {
+        if path.to_string_lossy() == goal.path {
+            continue;
+        }
+        let Ok(note) = workspace::read_full(&path) else { continue };
+        let hit = note
+            .wikilinks
+            .iter()
+            .find(|w| matches_goal(Some(w.target.rsplit('/').next().unwrap_or(&w.target).to_string())));
+        if let Some(w) = hit {
+            let (_, body) = workspace::split_front_matter(&note.content);
+            linked.push(serde_json::json!({
+                "path": rel_of(workspace, &path),
+                "line": w.line,
+                "summary": workspace::extract_summary(body),
+                "mtime": note.mtime,
+            }));
+        }
+    }
+    linked.sort_by(|a, b| b["mtime"].as_u64().cmp(&a["mtime"].as_u64()));
+    linked.truncate(40);
+
+    Ok(serde_json::json!({
+        "goal": {
+            "title": goal.title,
+            "path": goal.rel_path,
+            "status": if goal.status.is_empty() { "active" } else { goal.status.as_str() },
+            "why": fm_str(&goal.frontmatter, "why"),
+            "horizon": fm_str(&goal.frontmatter, "horizon"),
+            "content": truncate_chars(&goal.body, 4000),
+        },
+        "open_commitments": commitments,
+        "opportunities": opps,
+        "linked_notes": linked,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Context pack
+// ---------------------------------------------------------------------------
+
+fn topic_terms(topic: &str) -> Vec<String> {
+    let mut terms: Vec<String> = topic
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.to_lowercase())
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+fn count_hits(haystack_lower: &str, terms: &[String]) -> usize {
+    terms.iter().map(|t| haystack_lower.matches(t.as_str()).count()).sum()
+}
+
+/// The first few lines of `body` that mention a term, each with one line of
+/// context either side, capped at `max_chars`.
+fn excerpt(body: &str, terms: &[String], max_chars: usize) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut keep = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_lowercase();
+        if terms.iter().any(|t| lower.contains(t.as_str())) {
+            for j in i.saturating_sub(1)..=(i + 1).min(lines.len().saturating_sub(1)) {
+                keep[j] = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut last_kept: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if !keep[i] || line.trim().is_empty() {
+            continue;
+        }
+        if last_kept.is_some_and(|l| i > l + 1) {
+            out.push_str("…\n");
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+        last_kept = Some(i);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    truncate_chars(out.trim_end(), max_chars)
+}
+
+/// Build a compact, source-cited bundle about `topic` for another model.
+/// `token_budget` is approximate (4 characters per token).
+pub fn context_pack(
+    workspace: &Path,
+    today: i64,
+    topic: &str,
+    purpose: Option<&str>,
+    token_budget: usize,
+) -> Result<Value, String> {
+    let terms = topic_terms(topic);
+    if terms.is_empty() {
+        return Err("topic needs at least one word of 3+ characters".into());
+    }
+    let budget_chars = token_budget.clamp(200, 50_000) * 4;
+    let mut pack = String::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mentions = |text: &str| count_hits(&text.to_lowercase(), &terms) > 0;
+
+    pack.push_str(&format!("# Context pack: {}\n\n", topic.trim()));
+    pack.push_str(&format!("- Date: {}\n", format_date(today)));
+    if let Some(p) = purpose.filter(|p| !p.trim().is_empty()) {
+        pack.push_str(&format!("- Purpose: {}\n", p.trim()));
+    }
+    pack.push('\n');
+
+    let objects = load_objects(workspace, None);
+
+    let goals: Vec<&MemoryObject> = objects
+        .iter()
+        .filter(|o| o.kind == "goal" && mentions(&format!("{} {}", o.title, o.body)))
+        .collect();
+    if !goals.is_empty() {
+        pack.push_str("## Related goals\n\n");
+        for g in &goals {
+            let why = fm_str(&g.frontmatter, "why").unwrap_or_else(|| g.summary.clone());
+            pack.push_str(&format!("- **{}** — {} (source: {})\n", g.title, why, g.rel_path));
+            sources.push(g.rel_path.clone());
+        }
+        pack.push('\n');
+    }
+
+    let loops: Vec<OpenLoop> = open_loops(workspace, today, &LoopFilter::default())
+        .into_iter()
+        .filter(|l| {
+            mentions(&format!(
+                "{} {} {}",
+                l.title,
+                l.person.as_deref().unwrap_or(""),
+                l.goal.as_deref().unwrap_or("")
+            ))
+        })
+        .collect();
+    if !loops.is_empty() {
+        pack.push_str("## Open commitments\n\n");
+        for l in &loops {
+            let due = match (&l.due, l.overdue) {
+                (Some(d), true) => format!(" — due {d} (OVERDUE)"),
+                (Some(d), false) => format!(" — due {d}"),
+                (None, _) => String::new(),
+            };
+            let who = l.person.as_ref().map(|p| format!(" — with {p}")).unwrap_or_default();
+            pack.push_str(&format!("- {}{due}{who} (source: {})\n", l.title, l.path));
+            sources.push(l.path.clone());
+        }
+        pack.push('\n');
+    }
+
+    let opps: Vec<Opportunity> = opportunities(workspace, today, &OpportunityFilter::default())
+        .into_iter()
+        .filter(|o| {
+            mentions(&format!(
+                "{} {} {}",
+                o.title,
+                o.why.as_deref().unwrap_or(""),
+                o.goal.as_deref().unwrap_or("")
+            ))
+        })
+        .collect();
+    if !opps.is_empty() {
+        pack.push_str("## Opportunities\n\n");
+        for o in &opps {
+            let dl = o.deadline.as_ref().map(|d| format!(" — deadline {d}")).unwrap_or_default();
+            pack.push_str(&format!(
+                "- {} (score {}){dl} (source: {})\n",
+                o.title, o.score, o.path
+            ));
+            sources.push(o.path.clone());
+        }
+        pack.push('\n');
+    }
+
+    // Evidence: the notes that talk about the topic most, title hits weighted.
+    let mut ranked: Vec<(usize, u64, PathBuf, String, String)> = Vec::new();
+    for path in workspace::walk_markdown_files(workspace) {
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        let (_, body) = workspace::split_front_matter(&raw);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let score = count_hits(&stem.to_lowercase(), &terms) * 5
+            + count_hits(&body.to_lowercase(), &terms).min(20);
+        if score == 0 {
+            continue;
+        }
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        ranked.push((score, mtime, path.clone(), stem, body.to_string()));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut evidence_count = 0usize;
+    if !ranked.is_empty() {
+        pack.push_str("## Evidence\n\n");
+        for (_, _, path, stem, body) in ranked.iter().take(25) {
+            let rel = rel_of(workspace, path);
+            let block = format!("### {stem}\n\nSource: {rel}\n\n{}\n\n", excerpt(body, &terms, 700));
+            if pack.chars().count() + block.chars().count() > budget_chars {
+                break;
+            }
+            pack.push_str(&block);
+            sources.push(rel);
+            evidence_count += 1;
+        }
+    }
+
+    let truncated = pack.chars().count() > budget_chars;
+    if truncated {
+        pack = truncate_chars(&pack, budget_chars);
+    }
+    sources.dedup();
+    let mut seen = std::collections::HashSet::new();
+    sources.retain(|s| seen.insert(s.clone()));
+
+    Ok(serde_json::json!({
+        "pack": pack,
+        "approx_tokens": pack.chars().count() / 4,
+        "token_budget": budget_chars / 4,
+        "truncated": truncated,
+        "counts": {
+            "goals": goals.len(),
+            "open_commitments": loops.len(),
+            "opportunities": opps.len(),
+            "evidence_notes": evidence_count,
+            "matching_notes_total": ranked.len(),
+        },
+        "sources": sources,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Writes (callers gate these behind --allow-write)
+// ---------------------------------------------------------------------------
+
+pub fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.trim().chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+        if out.chars().count() >= 60 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "note".into() } else { out }
+}
+
+/// A double-quoted YAML scalar. JSON string syntax is valid YAML, which gets
+/// us correct escaping of quotes, colons and newlines for free.
+fn yaml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// First free `dir/<slug>.md`, then `<slug>-2.md`, … so nothing is overwritten.
+fn unique_path(dir: &Path, slug: &str) -> PathBuf {
+    let first = dir.join(format!("{slug}.md"));
+    if !first.exists() {
+        return first;
+    }
+    (2u32..)
+        .map(|n| dir.join(format!("{slug}-{n}.md")))
+        .find(|p| !p.exists())
+        .expect("an unused file name exists")
+}
+
+fn write_new(workspace: &Path, dir: &str, slug: &str, content: &str) -> Result<String, String> {
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace not accessible: {e}"))?;
+    let folder = ws.join(dir);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("mkdir {}: {e}", folder.display()))?;
+    // The folder now exists, so canonicalising catches a symlink that points
+    // outside the workspace before anything is written through it.
+    let folder = folder.canonicalize().map_err(|e| e.to_string())?;
+    if !folder.starts_with(&ws) {
+        return Err(format!("{dir} resolves outside the workspace"));
+    }
+    let path = unique_path(&folder, slug);
+    std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(rel_of(&ws, &path))
+}
+
+pub struct NewCapture<'a> {
+    pub content: &'a str,
+    pub title: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub tags: &'a [String],
+}
+
+/// Drop a raw thought into the inbox for later triage.
+pub fn create_capture(workspace: &Path, c: &NewCapture) -> Result<String, String> {
+    if c.content.trim().is_empty() {
+        return Err("content must not be empty".into());
+    }
+    let today = format_date(today_days());
+    let first_line = c.content.lines().find(|l| !l.trim().is_empty()).unwrap_or("capture");
+    let title = c
+        .title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| first_line.trim_start_matches('#').trim().chars().take(60).collect());
+    let mut fm = format!("---\ntitle: {}\ninbox: true\ncreated: {today}\n", yaml_str(&title));
+    if let Some(s) = c.source.map(str::trim).filter(|s| !s.is_empty()) {
+        fm.push_str(&format!("source: {}\n", yaml_str(s)));
+    }
+    let tags: Vec<String> = c
+        .tags
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !tags.is_empty() {
+        let list: Vec<String> = tags.iter().map(|t| yaml_str(t)).collect();
+        fm.push_str(&format!("tags: [{}]\n", list.join(", ")));
+    }
+    fm.push_str("---\n\n");
+    let body = format!("{fm}{}\n", c.content.trim_end());
+    write_new(workspace, INBOX_DIR, &format!("{today}-{}", slugify(&title)), &body)
+}
+
+pub struct NewCommitment<'a> {
+    pub title: &'a str,
+    pub due: Option<&'a str>,
+    pub person: Option<&'a str>,
+    pub goal: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub confidence: Option<f64>,
+}
+
+fn as_link(s: &str) -> String {
+    let t = strip_link(s);
+    format!("[[{t}]]")
+}
+
+pub fn create_commitment(workspace: &Path, c: &NewCommitment) -> Result<String, String> {
+    let title = c.title.trim();
+    if title.is_empty() {
+        return Err("title must not be empty".into());
+    }
+    if let Some(d) = c.due {
+        if parse_date(d).is_none() {
+            return Err(format!("due must be YYYY-MM-DD, got {d:?}"));
+        }
+    }
+    let today = format_date(today_days());
+    let mut fm = format!(
+        "---\ntype: commitment\ntitle: {}\nstatus: open\ncreated: {today}\n",
+        yaml_str(title)
+    );
+    if let Some(d) = c.due {
+        fm.push_str(&format!("due: {}\n", &d.trim()[..10]));
+    }
+    for (key, value) in [("person", c.person), ("goal", c.goal), ("source", c.source)] {
+        if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            fm.push_str(&format!("{key}: {}\n", yaml_str(&as_link(v))));
+        }
+    }
+    if let Some(conf) = c.confidence {
+        fm.push_str(&format!("confidence: {}\n", conf.clamp(0.0, 1.0)));
+    }
+    fm.push_str("---\n\n");
+    let mut body = format!("{fm}# {title}\n");
+    if let Some(n) = c.notes.map(str::trim).filter(|n| !n.is_empty()) {
+        body.push_str(&format!("\n{n}\n"));
+    }
+    write_new(workspace, &format!("{BRAIN_DIR}/commitments"), &slugify(title), &body)
+}
+
+/// Statuses each kind accepts in `set_status`.
+pub fn allowed_statuses(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "commitment" => &["open", "waiting", "snoozed", "done", "dropped"],
+        "opportunity" => &["active", "snoozed", "acted", "expired", "dismissed"],
+        "goal" => &["active", "paused", "done"],
+        _ => &["active", "archived"],
+    }
+}
+
+/// Replace `key: …` inside a front-matter block, or append it. Line based on
+/// purpose: it leaves every other line, comment and ordering exactly as the
+/// user wrote it. `None` removes the key.
+fn set_fm_key(yaml: &str, key: &str, value: Option<&str>) -> String {
+    let prefix = format!("{key}:");
+    let mut lines: Vec<String> = Vec::new();
+    let mut done = false;
+    for line in yaml.lines() {
+        if line.starts_with(&prefix) {
+            if let (Some(v), false) = (value, done) {
+                lines.push(format!("{key}: {v}"));
+            }
+            done = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if let (Some(v), false) = (value, done) {
+        lines.push(format!("{key}: {v}"));
+    }
+    lines.join("\n")
+}
+
+/// Change the status of a memory object in place. `path` must already be a
+/// resolved, in-workspace path (the tool layer runs it through `safety`).
+pub fn set_status(
+    workspace: &Path,
+    path: &Path,
+    status: &str,
+    snooze_until: Option<&str>,
+) -> Result<Value, String> {
+    let obj = load_one(workspace, path)
+        .ok_or_else(|| "not a memory object (front matter needs `type: commitment|opportunity|goal|person`)".to_string())?;
+    let status = status.trim().to_lowercase();
+    let allowed = allowed_statuses(&obj.kind);
+    if !allowed.contains(&status.as_str()) {
+        return Err(format!(
+            "status {status:?} is not valid for a {}. Use one of: {}",
+            obj.kind,
+            allowed.join(", ")
+        ));
+    }
+    let until = match (status.as_str(), snooze_until) {
+        ("snoozed", Some(d)) if parse_date(d).is_some() => Some(d.trim()[..10].to_string()),
+        ("snoozed", Some(d)) => return Err(format!("snooze_until must be YYYY-MM-DD, got {d:?}")),
+        ("snoozed", None) => return Err("snoozed needs snooze_until (YYYY-MM-DD)".into()),
+        _ => None,
+    };
+
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let (fm, body) = workspace::split_front_matter(&raw);
+    let fm = fm.ok_or_else(|| "note has no front matter".to_string())?;
+    let fm = fm.replace("\r\n", "\n");
+    let fm = set_fm_key(&fm, "status", Some(&status));
+    let fm = set_fm_key(&fm, "snooze_until", until.as_deref());
+    let fm = set_fm_key(&fm, "updated", Some(&format_date(today_days())));
+    let rebuilt = format!("---\n{}\n---\n", fm.trim_end()).replace('\n', newline) + body;
+    std::fs::write(path, rebuilt).map_err(|e| e.to_string())?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": obj.rel_path,
+        "kind": obj.kind,
+        "previous_status": if obj.status.is_empty() { Value::Null } else { Value::String(obj.status) },
+        "status": status,
+        "snooze_until": until,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "prodigy-memory-{label}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    const TODAY: &str = "2026-12-01";
+    fn today() -> i64 {
+        parse_date(TODAY).unwrap()
+    }
+
+    #[test]
+    fn dates_round_trip_and_reject_garbage() {
+        for d in ["1970-01-01", "2000-02-29", "2026-12-01", "2031-12-31"] {
+            assert_eq!(format_date(parse_date(d).unwrap()), d);
+        }
+        assert_eq!(parse_date("1970-01-01"), Some(0));
+        assert_eq!(parse_date("2026-12-05T09:00").map(format_date).as_deref(), Some("2026-12-05"));
+        assert_eq!(parse_date("2026-12-02").unwrap() - parse_date("2026-11-30").unwrap(), 2);
+        assert!(parse_date("next friday").is_none());
+        assert!(parse_date("2026-13-01").is_none());
+    }
+
+    #[test]
+    fn strip_link_handles_alias_and_heading() {
+        assert_eq!(strip_link("[[Anna|A.]]"), "Anna");
+        assert_eq!(strip_link("[[Launch beta#Plan]]"), "Launch beta");
+        assert_eq!(strip_link("  plain  "), "plain");
+    }
+
+    #[test]
+    fn open_loops_filters_sorts_and_flags_overdue() {
+        let v = vault("loops");
+        put(&v, "brain/commitments/send-deck.md",
+            "---\ntype: commitment\nstatus: open\ndue: 2026-11-28\nperson: \"[[Anna]]\"\ngoal: \"[[Launch beta]]\"\n---\n# Send deck to Anna\n");
+        put(&v, "brain/commitments/intro.md",
+            "---\ntype: commitment\ndue: 2026-12-10\nperson: \"[[Ben]]\"\n---\n# Intro Ben to Cara\n");
+        put(&v, "brain/commitments/done.md",
+            "---\ntype: commitment\nstatus: done\ndue: 2026-11-01\n---\n# Already done\n");
+        put(&v, "brain/commitments/snoozed-future.md",
+            "---\ntype: commitment\nstatus: snoozed\nsnooze_until: 2026-12-20\n---\n# Sleeping\n");
+        put(&v, "brain/commitments/snoozed-past.md",
+            "---\ntype: commitment\nstatus: snoozed\nsnooze_until: 2026-11-30\n---\n# Woke up\n");
+        put(&v, "daily/today.md",
+            "- [ ] Call the bank due: 2026-12-02\n- [x] Finished thing\n- [ ] Undated chore\n");
+
+        let all = open_loops(&v, today(), &LoopFilter { include_tasks: true, ..Default::default() });
+        let titles: Vec<&str> = all.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Send deck to Anna",
+                "Call the bank due: 2026-12-02",
+                "Intro Ben to Cara",
+                "Woke up",
+                "Undated chore",
+            ]
+        );
+        assert!(all[0].overdue);
+        assert_eq!(all[0].days_until_due, Some(-3));
+        assert_eq!(all[0].person.as_deref(), Some("Anna"));
+        assert!(!all[2].overdue);
+        assert_eq!(all[1].kind, "task");
+        assert_eq!(all[1].line, Some(1));
+
+        let no_tasks = open_loops(&v, today(), &LoopFilter::default());
+        assert!(no_tasks.iter().all(|l| l.kind == "commitment"));
+
+        let anna = open_loops(&v, today(), &LoopFilter { person: Some("anna"), include_tasks: true, ..Default::default() });
+        assert_eq!(anna.len(), 1);
+
+        let by_goal = open_loops(&v, today(), &LoopFilter { goal: Some("[[launch-beta]]"), ..Default::default() });
+        assert_eq!(by_goal.len(), 1);
+
+        let soon = open_loops(&v, today(), &LoopFilter { due_before: Some("2026-12-03"), include_tasks: true, ..Default::default() });
+        assert_eq!(soon.len(), 2, "undated items are excluded by a due_before filter");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn opportunities_are_scored_and_expired_ones_hidden() {
+        let v = vault("opps");
+        put(&v, "brain/opportunities/grant.md",
+            "---\ntype: opportunity\nstatus: active\ndeadline: 2026-12-03\nvalue: 8\neffort: 4\ngoal: \"[[Launch beta]]\"\nwhy: Funding and network\n---\n# Founder grant\n");
+        put(&v, "brain/opportunities/podcast.md",
+            "---\ntype: opportunity\nvalue: 6\neffort: 2\n---\n# Podcast invite\n\nA warm intro from Dee.\n");
+        put(&v, "brain/opportunities/old.md",
+            "---\ntype: opportunity\ndeadline: 2026-11-20\nvalue: 9\neffort: 1\n---\n# Missed it\n");
+        put(&v, "brain/opportunities/no.md",
+            "---\ntype: opportunity\nstatus: dismissed\nvalue: 10\n---\n# Not for me\n");
+
+        let live = opportunities(&v, today(), &OpportunityFilter::default());
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].title, "Founder grant");
+        assert_eq!(live[0].urgency, 3.0);
+        assert_eq!(live[0].score, 9.0); // 8 - 4/2 + 3
+        assert_eq!(live[0].days_left, Some(2));
+        assert_eq!(live[1].score, 5.0); // 6 - 2/2 + 0
+        assert_eq!(live[1].why.as_deref(), Some("A warm intro from Dee."));
+
+        let with_expired = opportunities(&v, today(), &OpportunityFilter { include_expired: true, ..Default::default() });
+        assert_eq!(with_expired.len(), 3);
+        assert!(with_expired.iter().any(|o| o.expired && o.urgency == 0.0));
+
+        let strong = opportunities(&v, today(), &OpportunityFilter { score_min: Some(6.0), ..Default::default() });
+        assert_eq!(strong.len(), 1);
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn goal_context_gathers_linked_objects_and_notes() {
+        let v = vault("goal");
+        put(&v, "brain/goals/launch-beta.md",
+            "---\ntype: goal\ntitle: Launch beta\nwhy: Prove people want this\nhorizon: 2027-Q1\n---\n# Launch beta\n\nShip to 100 users.\n");
+        put(&v, "brain/commitments/send-deck.md",
+            "---\ntype: commitment\ndue: 2026-12-04\ngoal: \"[[Launch beta]]\"\n---\n# Send deck\n");
+        put(&v, "brain/opportunities/grant.md",
+            "---\ntype: opportunity\ngoal: launch-beta\nvalue: 7\n---\n# Grant\n");
+        put(&v, "notes/idea.md", "Thinking about [[launch-beta]] pricing.\n");
+        put(&v, "notes/unrelated.md", "Nothing here.\n");
+
+        let ctx = goal_context(&v, today(), "launch beta").unwrap();
+        assert_eq!(ctx["goal"]["title"], "Launch beta");
+        assert_eq!(ctx["goal"]["why"], "Prove people want this");
+        assert_eq!(ctx["open_commitments"].as_array().unwrap().len(), 1);
+        assert_eq!(ctx["opportunities"].as_array().unwrap().len(), 1);
+        let linked = ctx["linked_notes"].as_array().unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0]["path"], "notes/idea.md");
+
+        assert!(goal_context(&v, today(), "brain/goals/launch-beta.md").is_ok());
+        let err = goal_context(&v, today(), "world peace").unwrap_err();
+        assert!(err.contains("Launch beta"), "error should list known goals: {err}");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn context_pack_cites_sources_and_respects_budget() {
+        let v = vault("pack");
+        put(&v, "brain/goals/launch-beta.md",
+            "---\ntype: goal\nwhy: Prove demand for the beta\n---\n# Launch beta\n");
+        put(&v, "brain/commitments/pricing.md",
+            "---\ntype: commitment\ndue: 2026-11-20\n---\n# Send beta pricing to Anna\n");
+        put(&v, "notes/beta-plan.md", "Intro line.\nThe beta needs onboarding.\nAfter line.\n\nUnrelated tail.\n");
+        for i in 0..30 {
+            put(&v, &format!("notes/filler-{i}.md"), &format!("Beta thought {i}. {}\n", "padding ".repeat(60)));
+        }
+        put(&v, "notes/other.md", "Gardening notes.\n");
+
+        let pack = context_pack(&v, today(), "beta", Some("plan next week"), 2000).unwrap();
+        let text = pack["pack"].as_str().unwrap();
+        assert!(text.contains("# Context pack: beta"));
+        assert!(text.contains("Purpose: plan next week"));
+        assert!(text.contains("(OVERDUE)"));
+        assert!(text.contains("The beta needs onboarding."));
+        assert!(!text.contains("Unrelated tail."));
+        assert!(!text.contains("Gardening"));
+        let sources: Vec<&str> = pack["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+        assert!(sources.contains(&"notes/beta-plan.md"), "title hits rank first: {sources:?}");
+        assert!(sources.contains(&"brain/goals/launch-beta.md"));
+
+        let small = context_pack(&v, today(), "beta", None, 200).unwrap();
+        assert!(small["approx_tokens"].as_u64().unwrap() <= 210);
+        assert!(
+            small["counts"]["evidence_notes"].as_u64().unwrap()
+                < small["counts"]["matching_notes_total"].as_u64().unwrap()
+        );
+        assert!(context_pack(&v, today(), "a b", None, 500).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn capture_and_commitment_are_written_without_overwriting() {
+        let v = vault("write");
+        let c = NewCapture { content: "Call Dee about the podcast: \"soon\"", title: None, source: Some("chat"), tags: &["#idea".to_string()] };
+        let first = create_capture(&v, &c).unwrap();
+        let second = create_capture(&v, &c).unwrap();
+        assert!(first.starts_with("inbox/"));
+        assert_ne!(first, second, "a second capture must not overwrite the first");
+        let raw = std::fs::read_to_string(v.join(&first)).unwrap();
+        let (fm, body) = workspace::split_front_matter(&raw);
+        let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+        assert_eq!(fm["inbox"], true);
+        assert_eq!(fm["source"], "chat");
+        assert_eq!(fm["tags"][0], "idea");
+        assert_eq!(fm["title"], "Call Dee about the podcast: \"soon\"");
+        assert!(body.contains("Call Dee"));
+
+        let rel = create_commitment(&v, &NewCommitment {
+            title: "Send deck to Anna",
+            due: Some("2026-12-05"),
+            person: Some("Anna"),
+            goal: Some("[[Launch beta]]"),
+            source: None,
+            notes: Some("Promised on the call."),
+            confidence: Some(0.9),
+        }).unwrap();
+        assert_eq!(rel, "brain/commitments/send-deck-to-anna.md");
+        let loops = open_loops(&v, today(), &LoopFilter::default());
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].due.as_deref(), Some("2026-12-05"));
+        assert_eq!(loops[0].person.as_deref(), Some("Anna"));
+        assert_eq!(loops[0].goal.as_deref(), Some("Launch beta"));
+
+        assert!(create_commitment(&v, &NewCommitment {
+            title: "Bad date", due: Some("tomorrow"), person: None, goal: None, source: None, notes: None, confidence: None,
+        }).is_err());
+        assert!(create_capture(&v, &NewCapture { content: "  ", title: None, source: None, tags: &[] }).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn set_status_edits_front_matter_and_keeps_the_rest() {
+        let v = vault("status");
+        let original = "---\ntype: commitment\n# keep this comment\nstatus: open\ndue: 2026-12-05\n---\n# Send deck\n\nBody stays.\n";
+        put(&v, "brain/commitments/send-deck.md", original);
+        let path = v.join("brain/commitments/send-deck.md");
+
+        let res = set_status(&v, &path, "Snoozed", Some("2026-12-20")).unwrap();
+        assert_eq!(res["previous_status"], "open");
+        assert_eq!(res["snooze_until"], "2026-12-20");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep this comment"));
+        assert!(raw.contains("status: snoozed"));
+        assert!(raw.contains("snooze_until: 2026-12-20"));
+        assert!(raw.ends_with("# Send deck\n\nBody stays.\n"));
+        assert!(open_loops(&v, today(), &LoopFilter::default()).is_empty());
+
+        set_status(&v, &path, "done", None).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("status: done"));
+        assert!(!raw.contains("snooze_until"), "leaving snoozed clears the snooze date");
+        assert_eq!(raw.matches("status:").count(), 1);
+
+        assert!(set_status(&v, &path, "acted", None).is_err(), "acted is an opportunity status");
+        assert!(set_status(&v, &path, "snoozed", None).is_err());
+        put(&v, "notes/plain.md", "Just a note.\n");
+        assert!(set_status(&v, &v.join("notes/plain.md"), "done", None).is_err());
+        let _ = std::fs::remove_dir_all(&v);
+    }
+}
