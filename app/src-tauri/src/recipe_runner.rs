@@ -875,6 +875,22 @@ pub async fn run_recipe(
     if let Some(text) = &brief {
         ctx.vars.insert("brief".to_string(), text.clone());
     }
+    // `{{recent_notes}}` and `{{goals}}`: facts the app can state, so a
+    // recipe does not spend model turns (and tools) finding them out.
+    type Gather = fn(&Path) -> String;
+    let gathered: [(&str, Gather); 2] = [
+        ("recent_notes", super::brain_tools::recent_notes_markdown),
+        ("goals", super::brain_tools::goals_markdown),
+    ];
+    for (name, gather) in gathered {
+        if !recipe.uses_var(name) {
+            continue;
+        }
+        let ws = workspace.to_path_buf();
+        if let Ok(text) = tauri::async_runtime::spawn_blocking(move || gather(&ws)).await {
+            ctx.vars.insert(name.to_string(), text);
+        }
+    }
     let output = recipe.resolved_output(&ctx).map(|path| RunOutput {
         path,
         fallback: brief.clone(),

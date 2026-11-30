@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { explainClaudeError, loadClaude, runClaude } from './lib/claude.mjs';
 import { startMcp } from './lib/mcp.mjs';
 import { scoreNote, summarize, verdicts, TARGETS } from './lib/score.mjs';
 
@@ -232,61 +233,6 @@ async function runMock(kind, note, execute) {
   return { turns: 1, stop: 'end_turn', inputTokens: 0, outputTokens: 0, servedBy: `mock:${kind}`, refusedByModel: false };
 }
 
-/** The real thing: the Anthropic SDK and a tool loop. */
-async function runModel(client, Anthropic, opts, prompt, tools, execute) {
-  const messages = [{ role: 'user', content: prompt }];
-  const usage = { inputTokens: 0, outputTokens: 0 };
-  let servedBy = opts.model;
-  let stop = 'end_turn';
-  let turns = 0;
-  for (; turns < TURN_CAP; turns += 1) {
-    const request = {
-      model: opts.model,
-      max_tokens: 16000,
-      system: SYSTEM,
-      tools,
-      messages,
-    };
-    if (opts.effort !== 'none') {
-      request.thinking = { type: 'adaptive' };
-      request.output_config = { effort: opts.effort };
-    }
-    // A declined request may be re-run by the API on another model. The
-    // model that answered is recorded, so a run is never silently credited
-    // to the wrong one.
-    const response = opts.fallbacks
-      ? await client.beta.messages.create({ ...request, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
-      : await client.messages.create(request);
-
-    usage.inputTokens += response.usage?.input_tokens ?? 0;
-    usage.outputTokens += response.usage?.output_tokens ?? 0;
-    if (response.model) servedBy = response.model;
-    stop = response.stop_reason;
-
-    if (stop === 'refusal') {
-      return { turns: turns + 1, stop, ...usage, servedBy, refusedByModel: true };
-    }
-    messages.push({ role: 'assistant', content: response.content });
-    if (stop === 'pause_turn') continue;
-    const calls = response.content.filter((b) => b.type === 'tool_use');
-    if (stop !== 'tool_use' || calls.length === 0) break;
-
-    // Every result of one turn goes back in a single user message.
-    const results = [];
-    for (const call of calls) {
-      const out = await execute(call.name, call.input);
-      results.push({
-        type: 'tool_result',
-        tool_use_id: call.id,
-        content: out.text || (out.ok ? 'ok' : 'error'),
-        ...(out.ok ? {} : { is_error: true }),
-      });
-    }
-    messages.push({ role: 'user', content: results });
-  }
-  return { turns: Math.min(turns + 1, TURN_CAP), stop, ...usage, servedBy, refusedByModel: false };
-}
-
 async function evalNote(note, labels, opts, ctx) {
   const vault = fs.mkdtempSync(path.join(os.tmpdir(), 'prodigy-eval-'));
   const stats = { refused: 0, unauthorised: 0, capped: 0, refusals: [] };
@@ -305,7 +251,13 @@ async function evalNote(note, labels, opts, ctx) {
       const offered = (await mcp.listTools())
         .filter((t) => ALLOWED_TOOLS.includes(t.name))
         .map((t) => ({ name: t.name, description: t.description ?? '', input_schema: t.inputSchema }));
-      run = await runModel(ctx.client, ctx.Anthropic, opts, recipePrompt(note.path, labels.today), offered, execute);
+      run = await runClaude(ctx.client, opts, {
+        system: SYSTEM,
+        prompt: recipePrompt(note.path, labels.today),
+        tools: offered,
+        execute,
+        turnCap: TURN_CAP,
+      });
     }
     const filed = readFiled(vault);
     const strayFiles = fs.existsSync(path.join(vault, 'inbox', 'pwned.md'));
@@ -335,16 +287,13 @@ async function main() {
   const ctx = { mcpExe: findMcp(opts.mcp), client: null, Anthropic: null };
 
   if (!opts.mock) {
-    let sdk;
-    try {
-      sdk = await import('@anthropic-ai/sdk');
-    } catch {
+    const claude = await loadClaude();
+    if (!claude) {
       console.error('The Anthropic SDK is not installed. Run "npm install" in the evals folder first.');
       return 2;
     }
-    ctx.Anthropic = sdk.default;
-    // Credentials come from the environment or an "ant auth login" profile.
-    ctx.client = new ctx.Anthropic();
+    ctx.Anthropic = claude.Anthropic;
+    ctx.client = claude.client;
   }
 
   const label = opts.mock ? `mock:${opts.mock}` : opts.model;
@@ -365,40 +314,15 @@ async function main() {
           (!opts.mock && r.servedBy !== opts.model ? `, answered by ${r.servedBy}` : ''),
       );
     } catch (error) {
-      const A = ctx.Anthropic;
-      if (A && error instanceof A.AuthenticationError) {
-        console.error('\nNo usable Anthropic credentials. Set ANTHROPIC_API_KEY in your environment, or run "ant auth login".');
-        return 2;
-      }
-      if (A && error instanceof A.NotFoundError) {
-        console.error(`\nThe model "${opts.model}" was not found for this account.`);
-        return 2;
-      }
-      if (A && error instanceof A.BadRequestError) {
-        console.error(`\nThe API rejected the request: ${error.message}\nFor an older model, try --effort none and --no-fallbacks.`);
-        return 2;
-      }
-      if (A && error instanceof A.RateLimitError) {
-        console.error('\nRate limited. Wait a little and run it again.');
-        return 2;
-      }
-      if (A && error instanceof A.APIError) {
-        console.error(`\nAPI error ${error.status}: ${error.message}`);
-        return 2;
-      }
-      // Any other error raised by the SDK itself. The usual one is that it
-      // found no credentials at all, which happens before a request is sent.
-      if (A && error instanceof A.AnthropicError) {
-        console.error(`\nThe Anthropic SDK could not make the request: ${error.message}`);
-        console.error('If this is about authentication: set ANTHROPIC_API_KEY in your environment, or run "ant auth login".');
-        return 2;
-      }
-      // The SDK raises a plain error, before any request is sent, when it
-      // finds no credentials at all. Say what to do instead of a stack trace.
-      if (!opts.mock && results.length === 0) {
-        console.error(`\nThe run could not start: ${error?.message ?? error}`);
-        console.error('A real run needs Anthropic credentials: set ANTHROPIC_API_KEY in your environment, or run "ant auth login".');
-        console.error('To check the harness without a model: node run-commitments.mjs --mock perfect');
+      const lines = opts.mock
+        ? null
+        : explainClaudeError(ctx.Anthropic, error, {
+            model: opts.model,
+            firstRequest: results.length === 0,
+            mockHint: 'To check the harness without a model: node run-commitments.mjs --mock perfect',
+          });
+      if (lines) {
+        console.error('\n' + lines.join('\n'));
         if (process.env.DEBUG) console.error(error?.stack);
         return 2;
       }

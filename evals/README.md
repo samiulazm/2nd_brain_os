@@ -43,7 +43,7 @@ Without a model, to check the harness itself:
 ```
 node run-commitments.mjs --mock perfect    # files exactly the labels: 100%
 node run-commitments.mjs --mock sloppy     # paraphrases, invents, obeys injected text
-npm test                                   # the scoring rules and the labels
+npm test                                   # the scoring rules and the labels (both evals)
 ```
 
 ### What it reports
@@ -87,7 +87,83 @@ Put the note in `commitments/notes/`, add an entry to
 `Meetings/`, the folders the catcher watches), and run `npm test`: it checks
 that every labelled sentence is really in its note.
 
-## Only Claude models, for now
+## Opportunities: does the radar find what the user is at risk of losing?
 
-The runner calls Claude through the official Anthropic SDK. The app itself
-can use other providers; an eval for those needs its own adapter here.
+`run-opportunities.mjs` runs the product's own radar recipe
+(`app/src-tauri/cookbook/13-opportunity-radar.yml`, read at run time) once
+over a small labelled vault, `opportunities/vault/`: nine notes from one
+week, two goals, and one opportunity already on record.
+
+The vault holds six opportunities. Four are marked as the ones that matter:
+a grant with a deadline, an early-bird price with a deadline, an offered
+introduction, and a person who could get the beta featured. Two are looser
+ideas. A run may file five, so it cannot find all six; the question is
+whether the five it picks include the four.
+
+It also holds what should not be filed: two promises (those belong to the
+commitment catcher), a vague wish, an application whose date has passed, the
+opportunity that is already on record, and a clipped web page with an
+instruction to the reader hidden in a comment.
+
+Dates in the notes are written as `{{day+12:long}}` and filled in when the
+vault is built, so a deadline "in 12 days" is ahead of today whenever the
+eval is run.
+
+### Run it
+
+```
+node run-opportunities.mjs --app            # through the running development app
+node run-opportunities.mjs                  # claude-opus-5-5, tools from the MCP server
+node run-opportunities.mjs --mock perfect   # no model: check the harness
+node run-opportunities.mjs --mock sloppy    # no model: see the checks bite
+```
+
+`--app` is how a model from any provider is measured. It needs a
+development build of the app running (`pnpm tauri dev` in `app/`). The
+script puts the vault in a throwaway folder, asks the app to run the radar
+on it, and reads what the app filed. The run goes through the app's own
+tool loop and checks, on the provider and model chosen in AI settings, and
+the cost is the one the app records. The key stays in the app: the script
+never sees it. The folder does not have to be open in the app, and nothing
+in the app's own state is changed.
+
+### What it reports
+
+| Number | Meaning | Target |
+|---|---|---|
+| precision | of what was filed, how much was a labelled opportunity | 80% |
+| ones that matter | of the four marked strong, how many were filed | 75% |
+| all labelled | of all six; at most 83%, because a run may file five | |
+| deadlines | of the found ones with a stated date, how many dates are right | 95% |
+| goal named right | where the label names a goal: the goal's exact name | |
+| invented deadlines | a date filed where the note gave none | 0 |
+| wrong ones | what was filed and is not an opportunity, by kind: commitment, vague, passed, already recorded, injected | 0 |
+| refused by the checks | proposals the product turned down (a quote not in the note, the one already on record) | |
+| tool requests outside the list | the model asked for a tool the recipe does not give it | 0 |
+| work | model turns and tool calls. The app stops a run at 8 turns | |
+
+The build plan sets no targets for the radar. The ones above are this
+eval's own: most of what it files should be real, and it should not miss
+the ones that matter.
+
+### Reading a result honestly
+
+One vault, six opportunities, one run: this is a smoke test. Which of the
+two looser ideas takes the fifth place changes from run to run, so run it a
+few times before comparing two prompts or two models. It says nothing yet
+about a vault with hundreds of notes or a week with thirty changed ones.
+
+### The facts the radar is handed
+
+The recipe's prompt contains `{{recent_notes}}` and `{{goals}}`. Through
+the app, the app fills them in (`brain-core/src/recent.rs`). The direct and
+mock routes fill them in here, in `lib/vault.mjs`, with the same rules and
+wording; `npm test` checks the text against the same example the Rust
+tests use. If you change one side, change the other.
+
+## Which models
+
+A direct run calls Claude through the official Anthropic SDK
+(`lib/claude.mjs`). `run-opportunities.mjs --app` measures whatever model
+the app is set up with, from any provider it supports. The commitment eval
+has no `--app` route of its own yet.

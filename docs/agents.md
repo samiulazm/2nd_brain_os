@@ -92,6 +92,8 @@ is fine.
 | `{{workspace}}`   | Absolute workspace path                                                 | All triggers        |
 | `{{recipe}}`      | This recipe's `name:` (handy for self-reference inside prompts)         | All triggers        |
 | `{{brief}}`       | Today's brief, assembled by the app from the memory notes (see "Recipes without tools") | All triggers |
+| `{{recent_notes}}` | Your notes that changed in the last 7 days, newest first, one path per line with its age. At most 30; notes under `brain/`, empty notes and notes over 100 KB are left out. `(none)` when nothing changed | All triggers |
+| `{{goals}}`       | Your active goals (notes with `type: goal`), one per line, with the `why` when the note has one. `(none recorded)` when there are none | All triggers |
 
 ---
 

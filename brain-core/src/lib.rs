@@ -18,4 +18,5 @@
 pub mod vault;
 
 pub mod brief;
+pub mod recent;
 pub mod memory;

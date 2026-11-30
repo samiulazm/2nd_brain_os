@@ -314,6 +314,27 @@ pub fn daily_brief_markdown(workspace: &Path) -> String {
     ))
 }
 
+/// `{{recent_notes}}` for a recipe prompt: the user's notes that changed in
+/// the last week, newest first, one per line.
+pub fn recent_notes_markdown(workspace: &Path) -> String {
+    use brain_core::recent;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    recent::recent_markdown(&recent::recent_notes(
+        workspace,
+        now,
+        recent::RECENT_DAYS,
+        recent::RECENT_MAX_NOTES,
+    ))
+}
+
+/// `{{goals}}` for a recipe prompt: the user's active goals, one per line.
+pub fn goals_markdown(workspace: &Path) -> String {
+    brain_core::recent::goals_markdown(workspace)
+}
+
 fn list_review_queue(workspace: &Path, args: &Value) -> Result<Value, String> {
     let items = memory::review_queue(workspace, flag(args, "include_resolved"));
     Ok(json!({ "count": items.len(), "review": items }))

@@ -521,6 +521,36 @@ fn find_goal(goals: &[MemoryObject], wanted: &str) -> Option<usize> {
         })
 }
 
+/// The goal a model named, as the goal is really called.
+///
+/// A model that was shown "Launch the beta (why: get fifty users)" may hand
+/// the whole line back as the goal, and a link to a goal that does not exist
+/// is worse than no link. So a name that is a known goal's title, file name
+/// or path becomes that goal's title, and so does a known title followed by
+/// more text after a separator. Anything else is kept as written: a goal may
+/// be named before it has a note.
+pub fn goal_name(workspace: &Path, given: &str) -> String {
+    let text = strip_link(given);
+    let goals = load_objects(workspace, Some("goal"));
+    if let Some(i) = find_goal(&goals, &text) {
+        return goals[i].title.clone();
+    }
+    let lower = text.to_lowercase();
+    goals
+        .iter()
+        .filter(|g| {
+            let title = g.title.trim().to_lowercase();
+            !title.is_empty()
+                && lower
+                    .strip_prefix(&title)
+                    .map(str::trim_start)
+                    .is_some_and(|rest| rest.starts_with([':', '(', '-', '\u{2013}', '\u{2014}', ',', '.', ';']))
+        })
+        .max_by_key(|g| g.title.len())
+        .map(|g| g.title.clone())
+        .unwrap_or(text)
+}
+
 pub fn goal_context(workspace: &Path, today: i64, wanted: &str) -> Result<Value, String> {
     let goals = load_objects(workspace, Some("goal"));
     let Some(idx) = find_goal(&goals, wanted) else {
@@ -1170,7 +1200,8 @@ fn create_commitment_inner(workspace: &Path, c: &NewCommitment, trusted: bool) -
     if let Some(d) = c.due {
         fm.push_str(&format!("due: {}\n", &d.trim()[..10]));
     }
-    for (key, value) in [("person", c.person), ("goal", c.goal), ("source", c.source)] {
+    let goal = c.goal.map(|g| goal_name(workspace, g));
+    for (key, value) in [("person", c.person), ("goal", goal.as_deref()), ("source", c.source)] {
         if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
             fm.push_str(&format!("{key}: {}\n", yaml_str(&as_link(v))));
         }
@@ -1256,7 +1287,8 @@ fn create_opportunity_inner(workspace: &Path, o: &NewOpportunity, trusted: bool)
             fm.push_str(&format!("{key}: {n}\n"));
         }
     }
-    for (key, value) in [("goal", o.goal), ("source", o.source)] {
+    let goal = o.goal.map(|g| goal_name(workspace, g));
+    for (key, value) in [("goal", goal.as_deref()), ("source", o.source)] {
         if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
             fm.push_str(&format!("{key}: {}\n", yaml_str(&as_link(v))));
         }
@@ -2589,6 +2621,48 @@ mod tests {
         assert_eq!(feedback_summary(&empty)["precision"], Value::Null);
         let _ = std::fs::remove_dir_all(&v);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn a_goal_is_stored_by_its_real_name() {
+        let v = vault("goalname");
+        create_goal(&v, &NewGoal { title: "Launch the beta", why: Some("Get the first fifty paying users") }).unwrap();
+        create_goal(&v, &NewGoal { title: "Launch", why: None }).unwrap();
+        assert_eq!(goal_name(&v, "Launch the beta"), "Launch the beta");
+        assert_eq!(goal_name(&v, "[[launch-the-beta]]"), "Launch the beta");
+        assert_eq!(goal_name(&v, "brain/goals/launch-the-beta.md"), "Launch the beta");
+        // The whole line a model was shown, handed back.
+        assert_eq!(goal_name(&v, "Launch the beta: Get the first fifty paying users"), "Launch the beta");
+        assert_eq!(goal_name(&v, "launch the beta (why: Get the first fifty paying users)"), "Launch the beta");
+        assert_eq!(goal_name(&v, "Launch \u{2014} soon"), "Launch");
+        // Another goal that merely begins the same way is left alone.
+        assert_eq!(goal_name(&v, "Launch the beta in Japan"), "Launch the beta in Japan");
+        assert_eq!(goal_name(&v, "Write the book"), "Write the book");
+
+        put(&v, "inbox/a.md", "The grant closes soon. Dee can introduce us.\n");
+        let filed = |title: &str, goal: &str, quote: &str| {
+            let made = create_opportunity(&v, &NewOpportunity {
+                title,
+                deadline: None,
+                value: None,
+                effort: None,
+                goal: Some(goal),
+                why: None,
+                next_action: None,
+                source: Some("inbox/a.md"),
+                source_quote: Some(quote),
+                confidence: None,
+                origin: None,
+            })
+            .unwrap();
+            let raw = std::fs::read_to_string(v.join(&made.path)).unwrap();
+            let (fm, _) = workspace::split_front_matter(&raw);
+            let fm: Value = serde_yaml::from_str(&fm.unwrap()).unwrap();
+            fm["goal"].as_str().unwrap().to_string()
+        };
+        assert_eq!(filed("Apply for the grant", "Launch the beta: Get the first fifty paying users", "The grant closes soon."), "[[Launch the beta]]");
+        assert_eq!(filed("Ask Dee", "Something not written down yet", "Dee can introduce us."), "[[Something not written down yet]]");
+        let _ = std::fs::remove_dir_all(&v);
     }
 
     #[test]

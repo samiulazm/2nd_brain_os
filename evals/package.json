@@ -5,7 +5,8 @@
   "description": "Evals for Prodigy Brain's agents. See README.md.",
   "scripts": {
     "commitments": "node run-commitments.mjs",
-    "test": "node --test lib/score.test.mjs"
+    "opportunities": "node run-opportunities.mjs",
+    "test": "node --test lib/score.test.mjs lib/score-opportunities.test.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0"

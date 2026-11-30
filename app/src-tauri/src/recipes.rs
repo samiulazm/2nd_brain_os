@@ -1413,6 +1413,23 @@ tools:
     }
 
     #[test]
+    fn the_bundled_radar_is_handed_its_facts() {
+        let r = parse_recipe(include_str!("../cookbook/13-opportunity-radar.yml"), None).expect("bundled radar parses");
+        assert_eq!(r.trigger, TriggerKind::Schedule);
+        assert_eq!(r.write_mode, WriteMode::Zone);
+        // It reads, it checks what is on record, and it files. Nothing that
+        // lists the vault or needs Git, and one write tool.
+        assert_eq!(r.tools, vec!["read_note", "list_opportunities", "create_opportunity"]);
+        assert!(r.uses_var("recent_notes") && r.uses_var("goals"));
+        let mut ctx = TriggerCtx { workspace: PathBuf::from("/vault"), ..Default::default() };
+        ctx.vars.insert("recent_notes".into(), "- Daily/monday.md (1 day ago)\n- inbox/fair.md (2 days ago)".into());
+        ctx.vars.insert("goals".into(), "- Launch the beta (why: Get fifty users)".into());
+        let prompt = r.resolved_prompt(&ctx);
+        assert!(prompt.contains("- inbox/fair.md (2 days ago)") && prompt.contains("- Launch the beta (why: Get fifty users)"), "{prompt}");
+        assert!(!prompt.contains("{{"), "{prompt}");
+    }
+
+    #[test]
     fn parse_on_save_requires_match() {
         let yaml = r#"
 name: NoMatch
