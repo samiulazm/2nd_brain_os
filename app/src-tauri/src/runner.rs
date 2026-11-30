@@ -938,6 +938,7 @@ pub fn run_with(initial_file: Option<String>) {
             brain_tools::brain_setup_state,
             brain_tools::brain_create_goal,
             brain_tools::brain_save_profile,
+            brain_tools::brain_folder_writable,
             presence_tray::presence_get,
             presence_tray::presence_set,
             presence_tray::presence_request_quit,

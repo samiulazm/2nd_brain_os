@@ -547,6 +547,51 @@ fn give_feedback(workspace: &Path, path: &str, feedback: &str) -> Result<Value, 
     memory::give_feedback(workspace, &abs, feedback)
 }
 
+/// Whether the app can write into a folder. `reason` is empty, `missing`
+/// or `blocked`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FolderWrite {
+    pub ok: bool,
+    pub reason: &'static str,
+    /// The system's own words, for a bug report. Not shown as the message.
+    pub detail: String,
+}
+
+/// Find out by writing. A folder can exist and be readable and still refuse
+/// every write: Windows "Controlled folder access" does that to Documents
+/// and Desktop for an app it does not know, and reports "file not found".
+/// The probe goes into the app's own folder when that exists, so nothing
+/// appears among the user's notes even for a moment.
+pub fn folder_writable(folder: &std::path::Path) -> FolderWrite {
+    let say = |ok, reason, detail: String| FolderWrite { ok, reason, detail };
+    if !folder.is_dir() {
+        return say(false, "missing", String::new());
+    }
+    let own = folder.join(".solomd");
+    let dir = if own.is_dir() { own } else { folder.to_path_buf() };
+    let probe = dir.join(format!(".prodigy-write-check-{}", std::process::id()));
+    let _ = std::fs::remove_file(&probe);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            say(true, "", String::new())
+        }
+        Err(e) => say(false, "blocked", e.to_string()),
+    }
+}
+
+/// For Home: can anything be saved in this folder? Asked once when a
+/// folder opens, not on every refresh, because each refused write makes
+/// Windows show its own warning.
+#[tauri::command]
+pub async fn brain_folder_writable(workspace: String) -> Result<FolderWrite, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || folder_writable(&ws))
+        .await
+        .map_err(|e| format!("brain_folder_writable join: {e}"))
+}
+
 /// What the setup panel on Home needs to know about a vault: the goals in
 /// it, and whether there is anything of the user's own yet.
 #[tauri::command]
@@ -610,6 +655,30 @@ pub async fn brain_feedback_summary(workspace: String) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_tried_before_it_is_called_writable() {
+        let dir = std::env::temp_dir().join(format!("prodigy-writable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gone = folder_writable(&dir);
+        assert_eq!((gone.ok, gone.reason), (false, "missing"));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "x").unwrap();
+        assert!(folder_writable(&dir).ok);
+        // Nothing is left behind among the notes.
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["note.md"]);
+
+        // With the app's own folder there, the probe goes inside it.
+        std::fs::create_dir_all(dir.join(".solomd")).unwrap();
+        assert!(folder_writable(&dir).ok);
+        assert_eq!(std::fs::read_dir(dir.join(".solomd")).unwrap().count(), 0);
+
+        // A path that is a file, not a folder.
+        assert_eq!(folder_writable(&dir.join("note.md")).reason, "missing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refused_proposals_of_a_run_are_kept_for_review() {

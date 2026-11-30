@@ -86,6 +86,27 @@ const showSetup = computed(
   () => !!folder.value && !setupHidden.value && !setupSeen(folder.value, (k) => localStorage.getItem(k)),
 );
 const onLaunch = ref(homeOnLaunch((k) => localStorage.getItem(k)));
+// Set when the folder refuses writes (see `brain_folder_writable`).
+const writeBlocked = ref<{ ok: boolean; reason: string; detail: string } | null>(null);
+const onWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+
+/** Can anything be saved in this folder? True when it can, or when unknown. */
+async function checkWrite(): Promise<boolean> {
+  if (!folder.value) {
+    writeBlocked.value = null;
+    return true;
+  }
+  try {
+    const w = await invoke<{ ok: boolean; reason: string; detail: string }>('brain_folder_writable', {
+      workspace: folder.value,
+    });
+    writeBlocked.value = w.ok || w.reason !== 'blocked' ? null : w;
+    return w.ok;
+  } catch {
+    writeBlocked.value = null; // a build without the check
+    return true;
+  }
+}
 
 async function brain<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
   return invoke<T>('brain_tool', { workspace: folder.value, tool, args });
@@ -183,7 +204,9 @@ async function turnOnAgents() {
     scanSize.value = 0;
     await loadScanPlan();
   } catch (e) {
-    toasts.error(String(e));
+    // A folder that refuses writes gets the notice at the top, in plain
+    // words, in place of the system's own error.
+    if (await checkWrite()) toasts.error(String(e));
   } finally {
     scanBusy.value = false;
   }
@@ -197,6 +220,9 @@ function onScanProgress(status: ScanStatus) {
     scanSize.value = 0;
     void loadScanPlan();
     scheduleRefresh();
+    // Show what it found. The brief has room for one promise; the rest
+    // would otherwise sit behind a button.
+    if (status.filed > 0) void loadLoops().catch(() => {});
   }
 }
 
@@ -301,10 +327,12 @@ watch(folder, () => {
   scanSize.value = 0;
   scanPlan.value = null;
   void refresh();
+  void checkWrite();
 });
 
 onMounted(async () => {
   void refresh();
+  void checkWrite();
   try {
     unlistenIndex = await listen('solomd://index-updated', scheduleRefresh);
     unlistenScan = await listen<ScanStatus>('solomd://scan-progress', (e) => onScanProgress(e.payload));
@@ -331,6 +359,17 @@ onBeforeUnmount(() => {
         {{ t('home.backToNotes') }}
       </button>
     </header>
+
+    <section v-if="writeBlocked" class="home__notice" role="alert" data-testid="home-write-blocked">
+      <h2 class="home__notice-title">{{ t('home.writeBlockedTitle') }}</h2>
+      <p class="home__reason">{{ t('home.writeBlockedBody') }}</p>
+      <p v-if="onWindows" class="home__reason">{{ t('home.writeBlockedWindows') }}</p>
+      <div class="home__row">
+        <button class="home__btn" type="button" data-write="retry" @click="checkWrite">
+          {{ t('home.writeBlockedRetry') }}
+        </button>
+      </div>
+    </section>
 
     <HomeSetup
       v-if="folder && showSetup"
@@ -629,6 +668,19 @@ onBeforeUnmount(() => {
   text-transform: uppercase;
   color: var(--text-muted);
   margin: 0 0 10px;
+}
+.home__notice {
+  margin-top: 16px;
+  padding: 12px 14px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent, var(--text-muted));
+  border-radius: 8px;
+}
+.home__notice-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
 }
 .home__item {
   padding: 12px 14px;

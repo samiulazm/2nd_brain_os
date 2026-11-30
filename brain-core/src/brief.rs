@@ -16,6 +16,10 @@
 //!   5. one action for your main goal
 //!   6. one thing that is safe to let go
 //!
+//! Most promises found in old notes name nobody and have no date. When no
+//! promise to a person fills slot 2, the next open commitment does, so a
+//! vault with open commitments does not get an empty brief.
+//!
 //! A slot with nothing in it is left out. After several days without a
 //! brief it becomes a short "welcome back": what changed, and at most
 //! three things.
@@ -401,18 +405,42 @@ pub fn daily_brief(workspace: &Path, today: i64) -> Brief {
         .filter_map(|l| facts.created(&l.path).map(|c| (today - c, l)))
         .filter(|(age, _)| *age >= LET_GO_AFTER_DAYS)
         .max_by_key(|(age, _)| *age);
-    if let Some((age, l)) = stale {
-        take(
-            loop_item(
-                "let_go",
-                "Safe to let go",
+
+    // 2, again: no promise to a person filled the slot. The next open
+    // commitment does (soonest date first), unless it is the one about to
+    // be offered as safe to let go.
+    if !items.iter().any(|i| i.slot == "promise") {
+        let keep_for_let_go = stale.map(|(_, l)| l.path.as_str());
+        if let Some(l) = loops.iter().find(|l| {
+            l.status != "waiting" && !used.contains(&l.path) && Some(l.path.as_str()) != keep_for_let_go
+        }) {
+            let date = when(l.days_until_due, today, "was due", "Due")
+                .unwrap_or_else(|| "No date set.".into());
+            let item = loop_item(
+                "promise",
+                "A promise you made",
                 l,
-                format!("Open for {age} days with no date and no goal."),
-                "Decide whether it still matters. If not, mark it dropped.".into(),
+                format!("Something you said you would do. {date}"),
+                DO_FIVE.into(),
                 &facts,
-            ),
-            &mut used,
+            );
+            used.insert(item.path.clone());
+            let at = usize::from(items.first().is_some_and(|i| i.slot == "must_not_miss"));
+            items.insert(at, item);
+        }
+    }
+
+    if let Some((age, l)) = stale {
+        let item = loop_item(
+            "let_go",
+            "Safe to let go",
+            l,
+            format!("Open for {age} days with no date and no goal."),
+            "Decide whether it still matters. If not, mark it dropped.".into(),
+            &facts,
         );
+        used.insert(item.path.clone());
+        items.push(item);
     }
 
     // After several days without a brief: say what changed, and keep it to
@@ -716,10 +744,51 @@ mod tests {
         put(&v, "brain/opportunities/expired.md", &format!(
             "---\ntype: opportunity\nstatus: active\ndeadline: {}\n---\n# Missed thing\n", day(-1)));
         let b = daily_brief(&v, today());
-        assert_eq!(slots(&b), vec![("must_not_miss", "Conference talk")]);
+        assert_eq!(
+            slots(&b),
+            vec![("must_not_miss", "Conference talk"), ("promise", "Renew the passport")]
+        );
         assert_eq!(b.items[0].reason, "Closes tomorrow, Tuesday 1 Dec.");
         assert_eq!(b.items[0].next_step, "Decide today whether to go for it.");
+        assert_eq!(b.items[1].reason, "Something you said you would do. Due in 30 days, Wednesday 30 Dec.");
         let _ = std::fs::remove_dir_all(&v);
+    }
+
+    /// What a first scan of an old folder leaves: promises that name nobody
+    /// and mostly have no date, all recorded today.
+    #[test]
+    fn promises_to_nobody_still_make_a_brief() {
+        let v = vault("nobody");
+        for (stem, title, due) in [
+            ("trademark", "Check the trademark", None),
+            ("briefs", "Write ten briefs by hand", Some(day(31))),
+            ("mac", "Test the Mac build", None),
+        ] {
+            let due = due.map(|d| format!("due: {d}\n")).unwrap_or_default();
+            put(&v, &format!("brain/commitments/{stem}.md"), &format!(
+                "---\ntype: commitment\nstatus: open\n{due}confirmed: false\ncreated: {}\n---\n# {title}\n", day(0)));
+        }
+        let b = daily_brief(&v, today());
+        // The dated one first; one item, not three: the rest are behind "What am I forgetting?".
+        assert_eq!(slots(&b), vec![("promise", "Write ten briefs by hand")]);
+        assert_eq!(b.items[0].reason, "Something you said you would do. Due in 31 days, Thursday 31 Dec.");
+        assert!(b.items[0].inferred);
+        assert_eq!(b.open_commitments, 3);
+
+        // With no date anywhere it still says something, and says so plainly.
+        std::fs::remove_file(v.join("brain/commitments/briefs.md")).unwrap();
+        let b = daily_brief(&v, today());
+        assert_eq!(b.items.len(), 1);
+        assert_eq!(b.items[0].slot, "promise");
+        assert_eq!(b.items[0].reason, "Something you said you would do. No date set.");
+
+        // One old, undated commitment alone is still offered as safe to let go, not as a promise.
+        let w = vault("only-old");
+        put(&w, "brain/commitments/old.md", &format!(
+            "---\ntype: commitment\nstatus: open\ncreated: {}\n---\n# Reorganise the bookshelf\n", day(-40)));
+        assert_eq!(slots(&daily_brief(&w, today())), vec![("let_go", "Reorganise the bookshelf")]);
+        let _ = std::fs::remove_dir_all(&v);
+        let _ = std::fs::remove_dir_all(&w);
     }
 
     #[test]

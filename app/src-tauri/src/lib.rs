@@ -495,6 +495,7 @@ pub fn run() {
             brain_tools::brain_setup_state,
             brain_tools::brain_create_goal,
             brain_tools::brain_save_profile,
+            brain_tools::brain_folder_writable,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,
