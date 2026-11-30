@@ -1264,8 +1264,11 @@ function dispatchMenuAction(id: string) {
       return;
     case 'file.exit':
       // #221 — routes through Tauri's close-requested flow → unsaved-tabs
-      // confirm, same as the caption ✕ button.
-      void getCurrentWindow().close();
+      // confirm, same as the caption ✕ button. With "keep running" on, ✕
+      // only hides the window; Exit says it really means quit first.
+      void invoke('presence_request_quit')
+        .catch(() => {})
+        .finally(() => void getCurrentWindow().close());
       return;
     case 'view.darkMode':
       settings.setTheme(themeFamily(settings.theme) === 'dark' ? 'light' : 'dark');

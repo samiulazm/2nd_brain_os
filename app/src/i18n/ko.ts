@@ -1223,6 +1223,20 @@ export const ko: I18n = {
     profilesNoMcpBinary:
       '이 dev 빌드에는 solomd-mcp가 번들되지 않았습니다 — 스니펫은 플레이스홀더 경로를 사용합니다.',
   },
+  presence: {
+    heading: 'Running in the background',
+    keepRunning: 'Keep running when the window is closed',
+    keepRunningHint:
+      'Closing the window hides it. Prodigy Brain stays in the tray, so the morning brief is written and captures are picked up. Quit from the tray icon or with Exit in the menu.',
+    startAtLogin: 'Start when I sign in',
+    startAtLoginHint: 'Starts in the tray, without opening a window. Needs "Keep running" on.',
+    notify: 'Notify me when my brief is ready',
+    notifyHint: 'One system notification when a scheduled brief has been written.',
+    quietHours: 'Quiet hours',
+    quietFrom: 'From',
+    quietTo: 'to',
+    quietHoursHint: 'No notification in this time. One that comes up during it is shown when it ends.',
+  },
   recipes: {
     heading: 'Agent 레시피',
     intro:

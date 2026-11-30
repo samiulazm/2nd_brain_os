@@ -1231,6 +1231,20 @@ export const en = {
   },
   // v4.0 Pillar 2 — Agent Recipes (Settings → Integrations panel).
   // TODO(zh): translate these once the en strings stabilise.
+  presence: {
+    heading: 'Running in the background',
+    keepRunning: 'Keep running when the window is closed',
+    keepRunningHint:
+      'Closing the window hides it. Prodigy Brain stays in the tray, so the morning brief is written and captures are picked up. Quit from the tray icon or with Exit in the menu.',
+    startAtLogin: 'Start when I sign in',
+    startAtLoginHint: 'Starts in the tray, without opening a window. Needs "Keep running" on.',
+    notify: 'Notify me when my brief is ready',
+    notifyHint: 'One system notification when a scheduled brief has been written.',
+    quietHours: 'Quiet hours',
+    quietFrom: 'From',
+    quietTo: 'to',
+    quietHoursHint: 'No notification in this time. One that comes up during it is shown when it ends.',
+  },
   recipes: {
     heading: 'Agent recipes',
     intro:

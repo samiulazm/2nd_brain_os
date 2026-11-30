@@ -136,6 +136,12 @@ mod recipe_runner;
 mod on_change;
 #[path = "on_change_runner.rs"]
 mod on_change_runner;
+// Prodigy Brain — background presence: settings and quiet hours, then the
+// tray icon, hide-on-close and notifications.
+#[path = "presence.rs"]
+mod presence;
+#[path = "presence_tray.rs"]
+mod presence_tray;
 // v4.0 — bundled recipe cookbook (10+ ready-to-edit YAML templates).
 #[path = "cookbook.rs"]
 mod cookbook;
@@ -290,6 +296,12 @@ static CLOSE_CONFIRMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Frontend calls this once its close handling is done.
 #[tauri::command]
 fn force_close_window(window: tauri::Window) {
+    // Prodigy Brain: with "keep running" on, the main window is hidden
+    // instead of closed, so recipes go on running from the tray. Its
+    // frontend has just saved its session, exactly as for a real close.
+    if presence_tray::hide_instead_of_close(&window) {
+        return;
+    }
     if let Ok(mut confirmed) = CLOSE_CONFIRMED.lock() {
         confirmed.push(window.label().to_string());
     }
@@ -454,6 +466,11 @@ fn fit_main_window_once(win: &tauri::WebviewWindow) {
         return;
     }
     clamp_window_to_monitor(win);
+    // Prodigy Brain: started at login, the app stays in the tray until the
+    // user opens it from there.
+    if presence_tray::start_hidden() {
+        return;
+    }
     // #633 — Ensure Windows 11 taskbar / Alt+Tab always receives WM_SETICON
     // when revealing a frameless hidden-at-startup window.
     if let Some(icon) = win.app_handle().default_window_icon().cloned() {
@@ -705,6 +722,15 @@ pub fn run_with(initial_file: Option<String>) {
     // from the frontend, because the chord is a user setting.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    // Prodigy Brain background presence. Both plugins are used from Rust
+    // only (presence_tray.rs). The login entry passes --background so that
+    // launch stays in the tray.
+    let builder = builder
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![presence_tray::BACKGROUND_ARG]),
+        ));
 
     let app = builder
         .manage(PendingOpen(Mutex::new(pending)))
@@ -907,6 +933,9 @@ pub fn run_with(initial_file: Option<String>) {
             agent_tools::agent_list_runs,
             brain_tools::brain_tool,
             brain_tools::brain_review_resolve,
+            presence_tray::presence_get,
+            presence_tray::presence_set,
+            presence_tray::presence_request_quit,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,
@@ -1033,6 +1062,7 @@ pub fn run_with(initial_file: Option<String>) {
             // loaded yet (the loop polls workspace state every minute
             // and recipes are loaded eagerly by `recipes_list`).
             recipe_runner::spawn_cron_loop(app.handle().clone());
+            presence_tray::init(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())

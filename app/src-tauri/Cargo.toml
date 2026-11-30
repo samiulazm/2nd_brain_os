@@ -51,7 +51,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset", "image-png"] }
+# tray-icon: Prodigy Brain keeps running in the tray so a brief can arrive
+# while the window is closed (presence_tray.rs).
+tauri = { version = "2", features = ["protocol-asset", "image-png", "tray-icon"] }
 tauri-plugin-opener = "2"
 # #86/#87(1) — single-instance: a second launch reactivates the existing
 # window instead of starting a duplicate process. Desktop only.
@@ -174,6 +176,10 @@ tauri-plugin-window-state = "2"
 # shortcut to register on a phone, and the mobile permission resolver would
 # choke on a plugin the build never loads.
 tauri-plugin-global-shortcut = "2"
+# Prodigy Brain background presence: a system notification when the brief is
+# ready, and (off by default) start at login. Both are called from Rust only.
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
 # #112 — fs_delete moves to the OS trash (Finder 废纸篓 / recycle bin) instead
 # of permanently unlinking; desktop only (mobile has no user-visible trash).
 trash = "5"

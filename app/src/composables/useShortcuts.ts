@@ -133,7 +133,10 @@ export function useShortcuts(hooks: Hooks = {}) {
     'file.copyPath': () => runById('file.copyPath'),
     'tab.reopenClosed': () => void files.reopenClosedTab(),
     'window.new': () => runById('window.new'),
-    'file.exit': () => void getCurrentWindow().close(),
+    'file.exit': () =>
+      void invoke('presence_request_quit')
+        .catch(() => {})
+        .finally(() => void getCurrentWindow().close()),
 
     'editor.caseCycle': () => runById('editor.caseCycle'),
     // 张工 4.14.8 report #5: AI rewrite was bound only inside CodeMirror's

@@ -110,6 +110,9 @@ pub mod recipe_runner;
 // Prodigy Brain — the on-change trigger: pure decisions and ledger, then
 // the loop that drives them (which needs the recipe runner).
 pub mod on_change;
+// Prodigy Brain — background presence, the part with no desktop in it. The
+// tray half (presence_tray.rs) is desktop only and lives in runner.rs.
+pub mod presence;
 #[cfg(not(target_os = "android"))]
 pub mod on_change_runner;
 // v4.0 — bundled recipe cookbook (10+ ready-to-edit YAML templates).

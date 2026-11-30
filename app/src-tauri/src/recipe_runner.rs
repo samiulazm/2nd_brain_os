@@ -961,17 +961,18 @@ struct RunOutput {
 /// If the model step failed or returned nothing and the app assembled the
 /// content itself (the daily brief), that is saved instead, with one line
 /// saying so. The user gets a brief whether or not a model was reachable.
+/// Returns what was saved, or `None` when nothing was.
 fn save_output(
     workspace: &Path,
     out: &RunOutput,
     answer: &Result<String, String>,
     handle: &RunHandle,
-) {
+) -> Option<String> {
     let (content, what) = match answer {
         Ok(text) if !text.trim().is_empty() => (format!("{}\n", text.trim_end()), "saved the answer"),
         other => {
             let Some(fallback) = &out.fallback else {
-                return;
+                return None;
             };
             let why = match other {
                 Err(e) if e.contains("no API key") => "no model key is set",
@@ -987,15 +988,17 @@ fn save_output(
             )
         }
     };
-    let text = match agent_tools::dispatch_tool_inner(
+    let written = agent_tools::dispatch_tool_inner(
         workspace,
         "write_note",
         serde_json::json!({ "path": out.path, "content": content, "allow_overwrite": true }),
-    ) {
+    );
+    let text = match &written {
         Ok(_) => format!("{what} to {}", out.path),
         Err(e) => format!("could not save the output to {}: {e}", out.path),
     };
     let _ = handle.append_step(serde_json::json!({ "kind": "note", "text": text }));
+    written.ok().map(|_| content)
 }
 
 fn provider_for(recipe: &Recipe) -> String {
@@ -1410,7 +1413,16 @@ async fn run_recipe_chat_loop(
 
     if zone {
         if let Some(out) = output {
-            save_output(workspace, out, &chat_result_text, &handle);
+            let saved = save_output(workspace, out, &chat_result_text, &handle);
+            // A scheduled run wrote its note while the user was not
+            // looking: say so. (A run the user started by hand needs no
+            // announcement.) Quiet hours are respected by the presence loop.
+            if let (Some(content), TriggerKind::Schedule) = (saved, recipe.trigger) {
+                super::presence::announce(super::presence::Announcement {
+                    title: format!("{} is ready", recipe.name),
+                    body: super::presence::brief_summary(&content),
+                });
+            }
         }
         // Proposals a check refused, and that were not filed some other way
         // during the run, are kept for the user to look at. Done before the

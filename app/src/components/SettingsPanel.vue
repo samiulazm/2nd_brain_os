@@ -56,6 +56,7 @@ import IntegrationsSettings from './IntegrationsSettings.vue';
 // AI rewrite — i.e. the cluster of "things Prodigy Brain talks to" rather
 // than a brand-new top-level category.
 import RecipesSettings from './RecipesSettings.vue';
+import PresenceSettings from './PresenceSettings.vue';
 import GithubSyncSettings from './GithubSyncSettings.vue';
 import WebdavSyncSettings, { type SyncSubTab } from './WebdavSyncSettings.vue';
 import CloudFolderBanner from './CloudFolderBanner.vue';
@@ -3134,6 +3135,9 @@ function onSelectPdfFont(v: string) {
         <!-- App Store builds strip the AI / Agent / Recipes / CostMeter
              surface under Guideline 3.1.1 (BYOK API keys unlocking paid
              functionality). The GitHub Developer ID build keeps them. -->
+        <!-- Prodigy Brain: tray, start at login, notifications, quiet hours. -->
+        <div v-if="!isPhoneOrTablet" data-cat="integrations"><PresenceSettings /></div>
+
         <div v-if="!IS_APP_STORE_BUILD" data-cat="integrations"><AISettings
           :enabled="settings.aiEnabled"
           :provider="(settings.aiProvider as any)"

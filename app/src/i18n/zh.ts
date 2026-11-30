@@ -1222,6 +1222,20 @@ export const zh: I18n = {
       '此 dev 构建未打包 solomd-mcp——配置片段中用占位路径代替。',
   },
   // v4.0 Pillar 2 — Agent Recipes（中文译为「Agent 任务」）
+  presence: {
+    heading: 'Running in the background',
+    keepRunning: 'Keep running when the window is closed',
+    keepRunningHint:
+      'Closing the window hides it. Prodigy Brain stays in the tray, so the morning brief is written and captures are picked up. Quit from the tray icon or with Exit in the menu.',
+    startAtLogin: 'Start when I sign in',
+    startAtLoginHint: 'Starts in the tray, without opening a window. Needs "Keep running" on.',
+    notify: 'Notify me when my brief is ready',
+    notifyHint: 'One system notification when a scheduled brief has been written.',
+    quietHours: 'Quiet hours',
+    quietFrom: 'From',
+    quietTo: 'to',
+    quietHoursHint: 'No notification in this time. One that comes up during it is shown when it ends.',
+  },
   recipes: {
     heading: 'Agent 任务',
     intro:
