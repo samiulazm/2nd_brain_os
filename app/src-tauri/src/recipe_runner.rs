@@ -860,6 +860,25 @@ pub async fn run_recipe(
 
     // Emit run_started + prompt steps.
     let _ = handle.emit_run_started(&meta);
+
+    // `{{brief}}`: today's brief, assembled by code from the memory notes.
+    // The model is handed finished facts to word, so the recipe needs no
+    // tools, and the same text is what gets saved if no model can be reached.
+    let brief = if recipe.uses_var("brief") {
+        let ws = workspace.to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || super::brain_tools::daily_brief_markdown(&ws))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    if let Some(text) = &brief {
+        ctx.vars.insert("brief".to_string(), text.clone());
+    }
+    let output = recipe.resolved_output(&ctx).map(|path| RunOutput {
+        path,
+        fallback: brief.clone(),
+    });
     let prompt_resolved = recipe.resolved_prompt(&ctx);
     let _ = handle.append_step(serde_json::json!({
         "kind": "prompt",
@@ -882,6 +901,7 @@ pub async fn run_recipe(
         Arc::clone(&final_meta_arc),
         &branch_name,
         &run_id,
+        output.as_ref(),
     )
     .await;
 
@@ -923,6 +943,59 @@ pub async fn run_recipe(
         branch: branch_name,
         status: final_meta.status,
     })
+}
+
+/// Where a run's answer is saved when its recipe sets `output:`.
+struct RunOutput {
+    /// Vault-relative note path, variables already filled in.
+    path: String,
+    /// What to save when the model produced nothing: the content the app
+    /// assembled itself. `None` when the recipe has no such content.
+    fallback: Option<String>,
+}
+
+/// Save a run's answer to the note its recipe names. The write goes through
+/// the ordinary tool dispatcher, so the zone fence, the write cap and the
+/// journal (and with it Undo) apply to it like to any other write.
+///
+/// If the model step failed or returned nothing and the app assembled the
+/// content itself (the daily brief), that is saved instead, with one line
+/// saying so. The user gets a brief whether or not a model was reachable.
+fn save_output(
+    workspace: &Path,
+    out: &RunOutput,
+    answer: &Result<String, String>,
+    handle: &RunHandle,
+) {
+    let (content, what) = match answer {
+        Ok(text) if !text.trim().is_empty() => (format!("{}\n", text.trim_end()), "saved the answer"),
+        other => {
+            let Some(fallback) = &out.fallback else {
+                return;
+            };
+            let why = match other {
+                Err(e) if e.contains("no API key") => "no model key is set",
+                Err(_) => "the model call did not succeed",
+                Ok(_) => "the model returned nothing",
+            };
+            (
+                format!(
+                    "{}\n\n*Assembled from your notes without a model ({why}).*\n",
+                    fallback.trim_end()
+                ),
+                "no answer from a model; saved what the app assembled from the notes",
+            )
+        }
+    };
+    let text = match agent_tools::dispatch_tool_inner(
+        workspace,
+        "write_note",
+        serde_json::json!({ "path": out.path, "content": content, "allow_overwrite": true }),
+    ) {
+        Ok(_) => format!("{what} to {}", out.path),
+        Err(e) => format!("could not save the output to {}: {e}", out.path),
+    };
+    let _ = handle.append_step(serde_json::json!({ "kind": "note", "text": text }));
 }
 
 fn provider_for(recipe: &Recipe) -> String {
@@ -1115,6 +1188,7 @@ async fn run_recipe_chat_loop(
     meta_arc: Arc<Mutex<RunMeta>>,
     branch: &str,
     run_id: &str,
+    output: Option<&RunOutput>,
 ) -> Result<(), String> {
     // ----- 1. Resolve provider / api_format / model / api_key -----
     let provider = {
@@ -1160,6 +1234,7 @@ async fn run_recipe_chat_loop(
         m.model = model.clone();
     }
 
+    let mut key_error: Option<String> = None;
     // Keyless providers (local Ollama, a self-hosted OpenAI-compatible
     // server declared as `provider: llama-cpp` / `lmstudio` / `vllm` /
     // `openai-compat`) must not fail the recipe just because the keychain
@@ -1171,7 +1246,17 @@ async fn run_recipe_chat_loop(
     } else {
         match ai_proxy::get_api_key(&canonical_provider) {
             Ok(k) => k,
-            Err(e) => return Err(format!("recipe '{}' provider '{}': {e}", recipe.slug, canonical_provider)),
+            Err(e) => {
+                let e = format!("recipe '{}' provider '{}': {e}", recipe.slug, canonical_provider);
+                // A recipe with a fallback for its `output:` still has
+                // something to deliver without a model, so it goes on to
+                // the saving step below instead of stopping here.
+                if !output.is_some_and(|o| o.fallback.is_some()) {
+                    return Err(e);
+                }
+                key_error = Some(e);
+                String::new()
+            }
         }
     };
 
@@ -1246,6 +1331,7 @@ async fn run_recipe_chat_loop(
     let cancel = Arc::new(AtomicBool::new(false));
 
     let chat_result = match api_format.as_str() {
+        _ if key_error.is_some() => Err(key_error.take().unwrap_or_default()),
         "anthropic" => {
             run_chat_anthropic_loop(
                 app,
@@ -1323,6 +1409,9 @@ async fn run_recipe_chat_loop(
         .unwrap_or(0);
 
     if zone {
+        if let Some(out) = output {
+            save_output(workspace, out, &chat_result_text, &handle);
+        }
         // Proposals a check refused, and that were not filed some other way
         // during the run, are kept for the user to look at. Done before the
         // journal closes, so they are part of the run and of its Undo.
@@ -1781,6 +1870,7 @@ mod tests {
             base_url: None,
             tools: vec![],
             write_mode: WriteMode::Branch,
+            output: None,
         };
         assert_eq!(provider_for(&r), "ollama");
     }
@@ -1803,6 +1893,7 @@ mod tests {
             base_url: None,
             tools: vec![],
             write_mode: WriteMode::Branch,
+            output: None,
         };
         assert_eq!(provider_for(&r), "anthropic");
     }

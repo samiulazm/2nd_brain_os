@@ -17,4 +17,5 @@
 #[path = "../../mcp-server/src/workspace.rs"]
 pub mod vault;
 
+pub mod brief;
 pub mod memory;

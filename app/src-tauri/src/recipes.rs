@@ -63,6 +63,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "get_goal_context",
     "build_context_pack",
     "list_review_queue",
+    "get_daily_brief",
     "create_capture",
     "create_commitment",
     "create_opportunity",
@@ -172,6 +173,8 @@ struct RecipeRaw {
     tools: Option<Vec<String>>,
     #[serde(default, rename = "write-mode")]
     write_mode: Option<String>,
+    #[serde(default)]
+    output: Option<String>,
 }
 
 /// Validated, runtime-ready recipe. Constructed via [`parse_recipe`] from a
@@ -203,6 +206,11 @@ pub struct Recipe {
     pub tools: Vec<String>,
     /// `write-mode:` in the YAML. Defaults to `branch`.
     pub write_mode: WriteMode,
+    /// `output:` in the YAML: a note under `brain/` or `inbox/` where the
+    /// app saves the model's final answer. May contain `{{date:...}}`. With
+    /// this a recipe needs no write tool, so it also works on a model that
+    /// cannot call tools.
+    pub output: Option<String>,
 }
 
 impl Recipe {
@@ -262,6 +270,26 @@ impl Recipe {
     /// prompt.
     pub fn resolved_prompt(&self, ctx: &TriggerCtx) -> String {
         resolve_variables(&self.prompt, ctx)
+    }
+
+    /// `output:` with its variables filled in.
+    pub fn resolved_output(&self, ctx: &TriggerCtx) -> Option<String> {
+        self.output.as_deref().map(|o| resolve_variables(o, ctx))
+    }
+
+    /// Does the prompt use `{{name}}`? The runner asks before it does the
+    /// work of producing a value that only some recipes want.
+    pub fn uses_var(&self, name: &str) -> bool {
+        let mut rest = self.prompt.as_str();
+        while let Some(open) = rest.find("{{") {
+            let after = &rest[open + 2..];
+            let Some(close) = after.find("}}") else { break };
+            if after[..close].trim() == name {
+                return true;
+            }
+            rest = &after[close + 2..];
+        }
+        false
     }
 
     /// Compute the next fire time for a schedule recipe given a reference
@@ -332,6 +360,9 @@ pub struct TriggerCtx {
     /// Override `now` for tests; production callers pass `None` and we use
     /// the current wall clock.
     pub now: Option<DateTime<Utc>>,
+    /// Values the runner worked out for this run, by variable name. For
+    /// example `brief`: today's brief as assembled by code.
+    pub vars: BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +437,7 @@ fn resolve_token(token: &str, ctx: &TriggerCtx, now: DateTime<Utc>) -> Option<St
         "trigger.sha" | "sha" => Some(ctx.trigger_sha.clone().unwrap_or_default()),
         "trigger.tag" | "tag" => Some(ctx.trigger_tag.clone().unwrap_or_default()),
         "workspace" => Some(ctx.workspace.to_string_lossy().to_string()),
-        _ => None,
+        other => ctx.vars.get(other).cloned(),
     }
 }
 
@@ -658,6 +689,43 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         }
     }
 
+    // `output:` — the app saves the model's answer itself. It goes through
+    // the same fence as any zone write, so the same conditions apply, and
+    // the folder is checked here so a typo fails when the recipe is loaded
+    // rather than at 07:30.
+    let output = match raw.output.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+        None => None,
+        Some(out) => {
+            if write_mode != WriteMode::Zone || !raw.allow_write {
+                return Err(format!(
+                    "recipe '{}': `output:` requires `allow-write: true` and `write-mode: zone`",
+                    raw.name
+                ));
+            }
+            if trigger == TriggerKind::OnChange {
+                return Err(format!(
+                    "recipe '{}': `output:` cannot be used with an on-change trigger",
+                    raw.name
+                ));
+            }
+            let path = out.replace('\\', "/");
+            let mut segments = path.split('/');
+            let first = segments.next().unwrap_or("");
+            let in_zone = ["brain", "inbox"].iter().any(|d| first.eq_ignore_ascii_case(d))
+                && segments.clone().count() > 0;
+            if !in_zone
+                || !path.to_ascii_lowercase().ends_with(".md")
+                || path.split('/').any(|s| s.is_empty() || s == "..")
+            {
+                return Err(format!(
+                    "recipe '{}': `output:` must be a .md note under brain/ or inbox/, got {out:?}",
+                    raw.name
+                ));
+            }
+            Some(path)
+        }
+    };
+
     Ok(Recipe {
         name: raw.name,
         slug,
@@ -674,6 +742,7 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         base_url: raw.base_url,
         tools,
         write_mode,
+        output,
     })
 }
 
@@ -710,12 +779,15 @@ pub fn recipe_to_yaml(recipe: &Recipe) -> String {
     if let Some(b) = &recipe.base_url {
         map.insert("base_url".into(), b.clone().into());
     }
-    if !recipe.tools.is_empty() {
-        let tools: Vec<serde_yaml::Value> = recipe.tools.iter().map(|t| t.clone().into()).collect();
-        map.insert("tools".into(), serde_yaml::Value::Sequence(tools));
-    }
+    // Always written, even when empty: `tools: []` means no tools, while a
+    // missing key means the default set.
+    let tools: Vec<serde_yaml::Value> = recipe.tools.iter().map(|t| t.clone().into()).collect();
+    map.insert("tools".into(), serde_yaml::Value::Sequence(tools));
     if recipe.write_mode == WriteMode::Zone {
         map.insert("write-mode".into(), "zone".to_string().into());
+    }
+    if let Some(o) = &recipe.output {
+        map.insert("output".into(), o.clone().into());
     }
     serde_yaml::to_string(&map).unwrap_or_default()
 }
@@ -1268,6 +1340,79 @@ tools:
     }
 
     #[test]
+    fn output_and_run_variables() {
+        let yaml = "name: Daily brief\ntrigger: schedule\nschedule: \"30 7 * * *\"\nallow-write: true\nwrite-mode: zone\ntools: []\noutput: \"brain/briefs/{{date:YYYY-MM-DD}}.md\"\nprompt: |\n  Reword this:\n  {{ brief }}\n  Done {{unknown}}.\n";
+        let r = parse_recipe(yaml, None).expect("valid");
+        assert!(r.tools.is_empty(), "an explicit empty list means no tools");
+        assert!(r.uses_var("brief"));
+        assert!(!r.uses_var("date") && !r.uses_var("brie"));
+
+        let mut ctx = TriggerCtx {
+            workspace: PathBuf::from("/vault"),
+            now: Some(Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap()),
+            ..Default::default()
+        };
+        // Without a value the token is left as it is, like any unknown one.
+        assert!(r.resolved_prompt(&ctx).contains("{{ brief }}"));
+        ctx.vars.insert("brief".into(), "# Brief\n\n## One thing".into());
+        let prompt = r.resolved_prompt(&ctx);
+        assert!(prompt.contains("Reword this:\n# Brief\n\n## One thing\n"), "{prompt}");
+        assert!(prompt.contains("{{unknown}}"), "{prompt}");
+        assert_eq!(r.resolved_output(&ctx).as_deref(), Some("brain/briefs/2026-12-01.md"));
+
+        // Survives the trip back to YAML, including "no tools".
+        let again = parse_recipe(&recipe_to_yaml(&r), None).expect("round trip");
+        assert!(again.tools.is_empty());
+        assert_eq!(again.output, r.output);
+
+        let with = |extra: &str| {
+            parse_recipe(
+                &format!("name: X\ntrigger: manual\n{extra}prompt: x\n"),
+                None,
+            )
+        };
+        // Needs the zone and the write switch.
+        for extra in [
+            "output: brain/x.md\n",
+            "allow-write: true\noutput: brain/x.md\n",
+            "write-mode: zone\noutput: brain/x.md\n",
+        ] {
+            let err = with(extra).unwrap_err();
+            assert!(err.contains("requires `allow-write: true` and `write-mode: zone`"), "{extra}: {err}");
+        }
+        // Only a note inside the zone.
+        for bad in ["Daily/x.md", "brain/x.txt", "brain", "brain/../x.md", "/brain/x.md", "notes/brain/x.md", "brain//x.md"] {
+            let err = with(&format!("allow-write: true\nwrite-mode: zone\noutput: \"{bad}\"\n")).unwrap_err();
+            assert!(err.contains("under brain/ or inbox/"), "{bad}: {err}");
+        }
+        for good in ["brain/briefs/x.md", "inbox/x.md", "Brain/Reviews/{{date:YYYY-WW}}.md"] {
+            assert!(with(&format!("allow-write: true\nwrite-mode: zone\noutput: \"{good}\"\n")).is_ok(), "{good}");
+        }
+        assert_eq!(with("allow-write: true\nwrite-mode: zone\n").unwrap().output, None);
+        // Not for on-change: its only writes are the two filing tools.
+        let err = parse_recipe(
+            "name: X\ntrigger: on-change\nmatch: \"inbox/**/*.md\"\nallow-write: true\nwrite-mode: zone\ntools: [read_note]\noutput: brain/x.md\nprompt: x\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("on-change"), "{err}");
+    }
+
+    #[test]
+    fn the_bundled_daily_brief_needs_no_tools() {
+        let r = parse_recipe(include_str!("../cookbook/14-daily-brief.yml"), None).expect("bundled brief parses");
+        assert_eq!(r.trigger, TriggerKind::Schedule);
+        assert_eq!(r.write_mode, WriteMode::Zone);
+        assert!(r.tools.is_empty(), "the model only words the brief: {:?}", r.tools);
+        assert!(r.uses_var("brief"));
+        assert_eq!(r.output.as_deref(), Some("brain/briefs/{{date:YYYY-MM-DD}}.md"));
+        let mut ctx = TriggerCtx { workspace: PathBuf::from("/vault"), ..Default::default() };
+        ctx.vars.insert("brief".into(), "# Brief for Monday".into());
+        let prompt = r.resolved_prompt(&ctx);
+        assert!(prompt.contains("# Brief for Monday") && !prompt.contains("{{"), "{prompt}");
+    }
+
+    #[test]
     fn parse_on_save_requires_match() {
         let yaml = r#"
 name: NoMatch
@@ -1525,6 +1670,7 @@ prompt: hi
             trigger_sha: Some("abc123".into()),
             trigger_tag: Some("idea".into()),
             now: None,
+            ..Default::default()
         };
         let out = Recipe::variables_resolve(
             "saved {{path}} = {{trigger.path}}; {{sha}}; {{tag}}; keep {{example}}",

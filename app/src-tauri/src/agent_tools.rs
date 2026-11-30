@@ -147,6 +147,7 @@ pub const READ_TOOLS: &[&str] = &[
     "get_goal_context",
     "build_context_pack",
     "list_review_queue",
+    "get_daily_brief",
 ];
 pub const WRITE_TOOLS: &[&str] = &[
     "write_note",

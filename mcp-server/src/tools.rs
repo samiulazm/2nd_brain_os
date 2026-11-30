@@ -274,6 +274,13 @@ pub struct ListOpenLoopsArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetDailyBriefArgs {
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ListReviewQueueArgs {
     /// Also list items the user already accepted or dismissed. Default false.
     #[serde(default)]
@@ -906,6 +913,28 @@ impl SoloMdServer {
                 "open_loops": loops,
             }))
             .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Today's brief, assembled from the memory notes without a model.
+    #[tool(
+        name = "get_daily_brief",
+        description = "Today's brief as assembled from the user's memory notes, with no model involved: up to six items (one thing not to miss, a promise the user made, an opportunity closing soon, someone to follow up with, one action for the main goal, one thing that is safe to let go). Each item has the reason it surfaced, a smallest next step and its source note; `markdown` holds the whole brief as a note. After several days without a saved brief it is a short welcome-back with at most three items. Read-only: it does not save anything. Use this when the user asks what matters today or what they are forgetting."
+    )]
+    pub async fn get_daily_brief(
+        &self,
+        args: Parameters<GetDailyBriefArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let brief = brain_core::brief::daily_brief(workspace, memory::today_days());
+        let markdown = brain_core::brief::brief_markdown(&brief);
+        let mut out = serde_json::to_value(&brief)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        out["markdown"] = markdown.into();
+        Ok(CallToolResult::success(vec![
+            Content::json(out).map_err(|e| McpError::internal_error(e.to_string(), None))?
         ]))
     }
 
@@ -1557,7 +1586,7 @@ impl ServerHandler for SoloMdServer {
                  create_capture + create_commitment + create_opportunity + set_memory_status. \
                  Memory tools read notes typed in front matter \
                  (type: commitment | opportunity | goal | person): list_open_loops, \
-                 list_opportunities, get_goal_context, build_context_pack, list_review_queue. {workspace_blurb}"
+                 list_opportunities, get_goal_context, build_context_pack, list_review_queue, get_daily_brief. {workspace_blurb}"
             ))
     }
 }

@@ -34,6 +34,7 @@ prompt: |                        # required: the agent's instructions (multi-lin
   Write weekly/{{date:YYYY-WW}}.md: themes / decisions / open threads.
 allow-write: true                # default false — required if prompt asks for write_note / append_to_note
 write-mode: branch               # branch (default) = review branch + Accept/Reject; zone = direct writes into brain/ and inbox/ with Undo
+output: "brain/briefs/{{date:YYYY-MM-DD}}.md"   # optional (zone mode): the app saves the model's final answer to this note
 write-cap: 5                     # default 5, hard upper bound 50 — refusal bails before any side-effect
 provider: claude                 # optional: claude | openai | anthropic | gemini | ollama | local | …
 model: claude-sonnet-4-6         # optional, falls back to user's default model for the provider
@@ -90,6 +91,7 @@ is fine.
 | `{{date:FORMAT}}` | Current date in any [chrono](https://docs.rs/chrono) format string. Common: `YYYY-MM-DD`, `YYYY-WW` (ISO week), `YYYY-MM` | All triggers |
 | `{{workspace}}`   | Absolute workspace path                                                 | All triggers        |
 | `{{recipe}}`      | This recipe's `name:` (handy for self-reference inside prompts)         | All triggers        |
+| `{{brief}}`       | Today's brief, assembled by the app from the memory notes (see "Recipes without tools") | All triggers |
 
 ---
 
@@ -112,6 +114,7 @@ Read tools are always available; write tools require `allow-write: true`.
 | `read_agent_trace`| Read another run's `trace.jsonl` — opens the door to self-correcting recipes |
 | `list_open_loops`, `list_opportunities`, `get_goal_context`, `build_context_pack` | Read the memory layer: open commitments, ranked opportunities, a goal with what serves it, a cited briefing on a topic |
 | `list_review_queue` | Proposals a check refused that wait for the user's decision (see "Review queue" below) |
+| `get_daily_brief` | Today's brief as assembled by the app: up to six items with reason, next step and source, plus the whole brief as Markdown |
 
 ### Write (requires `allow-write: true`)
 
@@ -148,6 +151,23 @@ branch and needs neither Git nor a clean working tree. Its writes go straight in
 only inside `brain/` and `inbox/`; a write anywhere else is refused. Every write is recorded in
 the run folder, and **Undo** on the run in Settings → Recipes takes them back. There is no
 Accept or Reject step. `on-change` recipes must use this mode.
+
+### Recipes without tools
+
+A recipe does not have to call tools at all. Two fields let the app do the gathering and the
+saving, so the model only has to write:
+
+- `{{brief}}` in the prompt is replaced by today's brief, assembled by the app from the memory
+  notes: which commitment is past its date, which opportunity is closing, and so on, each with its
+  source. Nothing in it comes from a model.
+- `output:` names the note the model's final answer is saved to. It must be a `.md` note under
+  `brain/` or `inbox/`, needs `allow-write: true` and `write-mode: zone`, and may contain
+  `{{date:...}}`. An existing note at that path is replaced; Undo on the run restores it.
+
+With `tools: []` (an explicit empty list means no tools) such a recipe runs on any model,
+including a local one through `provider: ollama`, which cannot call tools. If the model step
+fails or returns nothing and the prompt used `{{brief}}`, the brief as assembled by the app is
+saved to `output:` instead, with a line saying so. `cookbook/14-daily-brief.yml` works this way.
 
 ### Review queue
 

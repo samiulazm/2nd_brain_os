@@ -33,6 +33,7 @@ pub const READ: &[&str] = &[
     "get_goal_context",
     "build_context_pack",
     "list_review_queue",
+    "get_daily_brief",
 ];
 
 // Only the consistency test below reads this list; the agent's own lists
@@ -96,6 +97,10 @@ pub fn descriptor(name: &str) -> Option<(&'static str, Value)> {
                     "token_budget": { "type": "integer", "description": "Approximate size limit in tokens. Default 2000, max 50000." }
                 }
             }),
+        ),
+        "get_daily_brief" => (
+            "Today's brief as the app assembled it from the memory notes: up to six items (one thing not to miss, a promise the user made, an opportunity closing soon, someone to follow up with, one action for the main goal, one thing that is safe to let go). Each item has the reason it surfaced, a smallest next step and its source; `markdown` holds the whole brief as a note. The facts are already gathered, ranked and checked, so use this instead of building a brief from the list tools.",
+            json!({ "type": "object", "properties": {} }),
         ),
         "list_review_queue" => (
             "List what an agent proposed that a check refused and that is waiting for the user's decision: for example a commitment whose quoted sentence was not found in its source note, or one with a date that could not be read. Each item has its title, what was proposed, the reason it was not filed, and its source. Read-only: only the user can accept or dismiss an item, in the app.",
@@ -222,6 +227,7 @@ pub fn dispatch(workspace: &Path, tool: &str, args: &Value) -> Option<Result<Val
         "get_goal_context" => get_goal_context(workspace, args),
         "build_context_pack" => build_context_pack(workspace, args),
         "list_review_queue" => list_review_queue(workspace, args),
+        "get_daily_brief" => get_daily_brief(workspace),
         "create_capture" => create_capture(workspace, args),
         "create_commitment" => {
             remember_refusal(workspace, tool, args, create_commitment(workspace, args))
@@ -289,6 +295,23 @@ fn build_context_pack(workspace: &Path, args: &Value) -> Result<Value, String> {
         text(args, "purpose"),
         budget,
     )
+}
+
+fn get_daily_brief(workspace: &Path) -> Result<Value, String> {
+    let brief = brain_core::brief::daily_brief(workspace, memory::today_days());
+    let markdown = brain_core::brief::brief_markdown(&brief);
+    let mut out = serde_json::to_value(&brief).map_err(|e| e.to_string())?;
+    out["markdown"] = markdown.into();
+    Ok(out)
+}
+
+/// Today's brief as a note, for a recipe prompt (`{{brief}}`) and for the
+/// copy that is saved when no model is available.
+pub fn daily_brief_markdown(workspace: &Path) -> String {
+    brain_core::brief::brief_markdown(&brain_core::brief::daily_brief(
+        workspace,
+        memory::today_days(),
+    ))
 }
 
 fn list_review_queue(workspace: &Path, args: &Value) -> Result<Value, String> {
@@ -581,6 +604,32 @@ mod tests {
         assert!(resolve_review(&vault, "../outside.md", "accept").is_err());
         assert!(resolve_review(&vault, "Daily/2026-12-01.md", "accept").is_err());
 
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn the_brief_is_a_tool_and_a_note() {
+        let vault = std::env::temp_dir().join(format!("prodigy-brief-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("brain/commitments")).unwrap();
+        let yesterday = memory::format_date(memory::today_days() - 1);
+        std::fs::write(
+            vault.join("brain/commitments/send-deck.md"),
+            format!("---\ntype: commitment\nstatus: open\ndue: {yesterday}\nperson: \"[[Anna]]\"\n---\n# Send the deck to Anna\n"),
+        )
+        .unwrap();
+
+        let out = super::super::agent_tools::dispatch_tool_inner(&vault, "get_daily_brief", json!({})).unwrap();
+        assert_eq!(out["date"], memory::format_date(memory::today_days()));
+        assert_eq!(out["items"][0]["slot"], "must_not_miss");
+        assert_eq!(out["items"][0]["title"], "Send the deck to Anna");
+        assert_eq!(out["items"][0]["path"], "brain/commitments/send-deck.md");
+        assert_eq!(out["past_their_date"], 1);
+        let md = out["markdown"].as_str().unwrap();
+        assert!(md.contains("## One thing not to miss") && md.contains("1 day past its date"), "{md}");
+        assert_eq!(md, daily_brief_markdown(&vault));
+        // Reading the brief writes nothing.
+        assert!(!vault.join("brain/briefs").exists());
         let _ = std::fs::remove_dir_all(&vault);
     }
 
