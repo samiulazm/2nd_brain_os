@@ -22,6 +22,13 @@
 //! from that journal, and leaves alone any file that was edited afterwards,
 //! so undoing an agent can never destroy something the user typed.
 //!
+//! A chat in the agent panel that may write gets a journal of its own
+//! ([`begin_panel`]). It is not fenced into the zone, because the user is
+//! there and asked for the write, but everything it creates or changes is
+//! recorded the same way and can be undone the same way. Its journal is
+//! kept apart from a recipe run's: the two can be going in one vault at
+//! once without either one's writes being counted as the other's.
+//!
 //! This module is plain file work with no Tauri or Git in it, so its tests
 //! run anywhere.
 
@@ -82,6 +89,92 @@ struct ActiveRun {
     refusals: Vec<Refusal>,
 }
 
+/// Chat runs that may write, by run id. Any number at once.
+static PANELS: Lazy<Mutex<HashMap<String, ActiveRun>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn panels() -> std::sync::MutexGuard<'static, HashMap<String, ActiveRun>> {
+    PANELS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+thread_local! {
+    /// The run on whose behalf the tool on this thread is being called.
+    static CURRENT_RUN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work` as a tool call of the given run. The tool loop wraps every
+/// dispatch in this, so a write is charged to the run that asked for it.
+pub fn with_run<T>(run_id: Option<&str>, work: impl FnOnce() -> T) -> T {
+    let previous = CURRENT_RUN.with(|c| c.replace(run_id.map(str::to_string)));
+    let out = work();
+    CURRENT_RUN.with(|c| *c.borrow_mut() = previous);
+    out
+}
+
+/// The chat run this thread is working for, if it has a journal.
+fn panel_id() -> Option<String> {
+    let id = CURRENT_RUN.with(|c| c.borrow().clone())?;
+    panels().contains_key(&id).then_some(id)
+}
+
+/// Is the tool on this thread being called by a chat run that journals its
+/// writes? Such a call is not part of any recipe run in the same vault.
+pub fn in_panel() -> bool {
+    panel_id().is_some()
+}
+
+/// Start journalling the writes of a chat run.
+pub fn begin_panel(run_id: &str, run_dir: &Path) {
+    panels().insert(
+        run_id.to_string(),
+        ActiveRun {
+            run_id: run_id.to_string(),
+            run_dir: run_dir.to_path_buf(),
+            entries: Vec::new(),
+            backups: 0,
+            refusals: Vec::new(),
+        },
+    );
+}
+
+/// Stop journalling a chat run and save what it wrote into its run folder.
+pub fn end_panel(run_id: &str) -> Vec<JournalEntry> {
+    let Some(run) = panels().remove(run_id) else {
+        return Vec::new();
+    };
+    save_journal(&run);
+    run.entries
+}
+
+fn save_journal(run: &ActiveRun) {
+    if run.entries.is_empty() {
+        return;
+    }
+    let _ = fs::create_dir_all(&run.run_dir);
+    if let Ok(json) = serde_json::to_string_pretty(&run.entries) {
+        if let Err(e) = fs::write(run.run_dir.join(JOURNAL), json) {
+            eprintln!("agent zone: could not save the journal for {}: {e}", run.run_id);
+        }
+    }
+}
+
+/// Copy a file's present content into the run folder before it is changed.
+fn keep_backup(run: &mut ActiveRun, workspace: &Path, target: &Option<String>) -> Result<Option<String>, String> {
+    let Some(rel) = target else { return Ok(None) };
+    let Ok(previous) = fs::read(workspace.join(rel)) else {
+        return Ok(None);
+    };
+    run.backups += 1;
+    let name = format!("undo/{}.bak", run.backups);
+    let dest = run.run_dir.join(&name);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("could not prepare undo: {e}"))?;
+    }
+    // If the old content cannot be saved, do not let the write happen: an
+    // unrecoverable change is worse than a refused one.
+    fs::write(&dest, previous).map_err(|e| format!("could not prepare undo: {e}"))?;
+    Ok(Some(name))
+}
+
 /// One zone run at most per vault. The recipe runner serialises runs, so a
 /// second `begin` for the same vault would be a bug; it replaces the first.
 static ACTIVE: Lazy<Mutex<HashMap<PathBuf, ActiveRun>>> =
@@ -108,6 +201,9 @@ pub fn begin(workspace: &Path, run_id: &str, run_dir: &Path) {
 /// Remember a refused proposal for the run in progress. Does nothing when
 /// no zone run is active in this vault.
 pub fn note_refusal(workspace: &Path, tool: &str, args: &Value, error: &str) {
+    if in_panel() {
+        return; // the user is in the chat and sees the refusal there
+    }
     if let Some(run) = active().get_mut(workspace) {
         if run.refusals.len() < MAX_REFUSALS {
             run.refusals.push(Refusal {
@@ -133,20 +229,17 @@ pub fn end(workspace: &Path) -> Vec<JournalEntry> {
     let Some(run) = active().remove(workspace) else {
         return Vec::new();
     };
-    if !run.entries.is_empty() {
-        let _ = fs::create_dir_all(&run.run_dir);
-        if let Ok(json) = serde_json::to_string_pretty(&run.entries) {
-            if let Err(e) = fs::write(run.run_dir.join(JOURNAL), json) {
-                eprintln!("agent zone: could not save the journal for {}: {e}", run.run_id);
-            }
-        }
-    }
+    save_journal(&run);
     run.entries
 }
 
 /// The id of the zone run in progress for this vault, if any. Memory tools
 /// stamp it on the notes they create.
 pub fn active_run_id(workspace: &Path) -> Option<String> {
+    if in_panel() {
+        // What the user asked for in a chat is theirs, not an agent's find.
+        return None;
+    }
     active().get(workspace).map(|r| r.run_id.clone())
 }
 
@@ -232,6 +325,8 @@ pub struct Pending {
     target: Option<String>,
     /// Backup of the previous content, if the target already existed.
     backup: Option<String>,
+    /// Set when the write belongs to a chat run: its id.
+    panel: Option<String>,
 }
 
 /// Call before a write tool runs.
@@ -242,12 +337,28 @@ pub struct Pending {
 ///   - if the tool is about to change an existing file, its content is
 ///     copied into the run folder first, so the change can be undone.
 pub fn before_write(workspace: &Path, tool: &str, args: &Value) -> Result<Option<Pending>, String> {
+    let path_arg = args.get("path").and_then(|v| v.as_str());
+
+    // A chat run: no fence (the user asked for the write), same journal.
+    if let Some(id) = panel_id() {
+        let mut map = panels();
+        if let Some(run) = map.get_mut(&id) {
+            let target = match tool {
+                "write_note" | "append_to_note" | "set_memory_status" => {
+                    path_arg.and_then(|p| vault_relative(workspace, p).ok())
+                }
+                _ => None,
+            };
+            let backup = keep_backup(run, workspace, &target)?;
+            return Ok(Some(Pending { target, backup, panel: Some(id) }));
+        }
+    }
+
     let mut map = active();
     let Some(run) = map.get_mut(workspace) else {
         return Ok(None);
     };
 
-    let path_arg = args.get("path").and_then(|v| v.as_str());
     let target = match tool {
         "write_note" | "append_to_note" => {
             let rel = vault_relative(workspace, path_arg.ok_or("path: required")?)?;
@@ -271,22 +382,8 @@ pub fn before_write(workspace: &Path, tool: &str, args: &Value) -> Result<Option
         _ => None,
     };
 
-    let mut backup = None;
-    if let Some(rel) = &target {
-        if let Ok(previous) = fs::read(workspace.join(rel)) {
-            run.backups += 1;
-            let name = format!("undo/{}.bak", run.backups);
-            let dest = run.run_dir.join(&name);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("could not prepare undo: {e}"))?;
-            }
-            // If the old content cannot be saved, do not let the write
-            // happen: an unrecoverable change is worse than a refused one.
-            fs::write(&dest, previous).map_err(|e| format!("could not prepare undo: {e}"))?;
-            backup = Some(name);
-        }
-    }
-    Ok(Some(Pending { target, backup }))
+    let backup = keep_backup(run, workspace, &target)?;
+    Ok(Some(Pending { target, backup, panel: None }))
 }
 
 /// Call after a write tool has succeeded, with what it returned.
@@ -303,17 +400,25 @@ pub fn after_write(workspace: &Path, pending: Pending, tool: &str, result: &Valu
     let Ok(bytes) = fs::read(workspace.join(&rel)) else {
         return;
     };
-    let mut map = active();
-    let Some(run) = map.get_mut(workspace) else {
-        return;
-    };
-    run.entries.push(JournalEntry {
+    let entry = JournalEntry {
         path: rel,
         action: if pending.backup.is_some() { "modified" } else { "created" }.to_string(),
         after_hash: content_hash(&bytes),
         backup: pending.backup,
         tool: tool.to_string(),
-    });
+    };
+    match &pending.panel {
+        Some(id) => {
+            if let Some(run) = panels().get_mut(id) {
+                run.entries.push(entry);
+            }
+        }
+        None => {
+            if let Some(run) = active().get_mut(workspace) {
+                run.entries.push(entry);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

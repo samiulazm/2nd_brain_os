@@ -981,6 +981,7 @@ pub fn run_with(initial_file: Option<String>) {
             phone_capture::phone_capture_set_enabled,
             phone_capture::phone_capture_new_link,
             trust::trust_report,
+            trust::agent_run_writes,
             presence_tray::presence_get,
             presence_tray::presence_set,
             presence_tray::presence_request_quit,

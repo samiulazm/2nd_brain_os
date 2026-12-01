@@ -1141,18 +1141,33 @@ fn tool_read_agent_trace(workspace: &Path, args: &Value) -> Result<Value, String
 /// etc.); current tools only need the workspace path. We accept it now so
 /// `ai_proxy` doesn't have to refactor when those tools arrive.
 pub async fn dispatch_tool(
+    app: &AppHandle,
+    workspace: &Path,
+    tool: &str,
+    args: Value,
+) -> Result<Value, String> {
+    dispatch_tool_in_run(app, workspace, tool, args, None).await
+}
+
+/// The same, for a tool call that belongs to a run. Naming the run is what
+/// lets a chat's writes go into the chat's own journal (and be undone as
+/// one step) while a recipe is running in the same vault.
+pub async fn dispatch_tool_in_run(
     _app: &AppHandle,
     workspace: &Path,
     tool: &str,
     args: Value,
+    run_id: Option<String>,
 ) -> Result<Value, String> {
     let workspace = workspace.to_path_buf();
     let tool = tool.to_string();
     // Each tool is sync filesystem work — bounce through spawn_blocking so
     // we don't park the streaming Tokio runtime on a slow disk read.
-    tauri::async_runtime::spawn_blocking(move || dispatch_tool_inner(&workspace, &tool, args))
-        .await
-        .map_err(|e| format!("dispatch join: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        super::agent_zone::with_run(run_id.as_deref(), || dispatch_tool_inner(&workspace, &tool, args))
+    })
+    .await
+    .map_err(|e| format!("dispatch join: {e}"))?
 }
 
 /// Sync dispatch — also the entry P2 recipes use when running outside the
@@ -1164,7 +1179,9 @@ pub fn dispatch_tool_inner(workspace: &Path, tool: &str, args: Value) -> Result<
     // workspace and we're about to call a write tool, charge it. Refusal
     // bails before any side-effect — the loop sees an Err result and
     // continues with the model's next turn.
-    if is_write_tool(tool) {
+    // A chat's write is not part of a recipe run in the same vault, so it
+    // is not counted against that recipe's limit.
+    if is_write_tool(tool) && !super::agent_zone::in_panel() {
         charge_write_cap(workspace)?;
     }
     // Prodigy Brain agent zone: inside a direct-write run this refuses a

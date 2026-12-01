@@ -44,6 +44,44 @@ const { t } = useI18n();
 
 const draft = ref('');
 const errorMsg = ref<string | null>(null);
+// What the last answer wrote in the vault, so it can be undone as one step.
+const lastWrites = ref<{ runId: string; paths: string[] } | null>(null);
+const undoing = ref(false);
+
+/** After an answer ends: did its run write anything? */
+async function loadWrites() {
+  const runId = agent.currentPersistRunId;
+  const folder = workspace.currentFolder;
+  if (!runId || !folder) return;
+  try {
+    const paths = await invoke<string[]>('agent_run_writes', { workspace: folder, runId });
+    lastWrites.value = paths.length ? { runId, paths } : null;
+  } catch {
+    lastWrites.value = null;
+  }
+}
+
+/** Take back everything the last answer wrote. A note edited since is left alone. */
+async function undoWrites() {
+  const folder = workspace.currentFolder;
+  const writes = lastWrites.value;
+  if (!folder || !writes || undoing.value) return;
+  undoing.value = true;
+  try {
+    const report = await invoke<{ removed: string[]; restored: string[]; skipped: { path: string; reason: string }[] }>(
+      'recipes_undo_run',
+      { workspace: folder, runId: writes.runId },
+    );
+    const undone = report.removed.length + report.restored.length;
+    if (report.skipped.length) toasts.info(t('agent.undoPartly', { n: undone, left: report.skipped.length }));
+    else toasts.success(t('agent.undoDone', { n: undone }));
+    lastWrites.value = null;
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    undoing.value = false;
+  }
+}
 const messagesRef = ref<HTMLUListElement | null>(null);
 const inputRef = ref<HTMLTextAreaElement | null>(null);
 
@@ -331,6 +369,7 @@ onMounted(async () => {
       }
       agent.isStreaming = false;
       agent.currentRunId = null;
+      void loadWrites();
     },
   );
   unlistenError = await listen<{ request_id: string; error: string }>(
@@ -346,6 +385,8 @@ onMounted(async () => {
       if (last && last.role === 'assistant' && last.content === '') {
         agent.messages.pop();
       }
+      // A run that failed or was stopped half way may still have written.
+      void loadWrites();
       if (e.payload.error !== 'cancelled') {
         errorMsg.value = e.payload.error;
       }
@@ -651,6 +692,16 @@ watch(stateKey, (k) => {
       </div>
 
       <div v-if="errorMsg" class="agent-panel__error">{{ errorMsg }}</div>
+
+      <div v-if="lastWrites" class="agent-panel__writes" data-testid="agent-writes">
+        <span class="agent-panel__writes-text">
+          {{ t('agent.wrote', { n: lastWrites.paths.length }) }}
+          <span class="agent-panel__writes-list">{{ lastWrites.paths.join(', ') }}</span>
+        </span>
+        <button class="rp-btn" type="button" data-testid="agent-undo" :disabled="undoing" @click="undoWrites">
+          {{ t('agent.undo') }}
+        </button>
+      </div>
 
       <footer class="agent-panel__compose">
         <textarea
@@ -1027,6 +1078,25 @@ watch(stateKey, (k) => {
 }
 
 /* --- Compose ------------------------------------------------------------- */
+.agent-panel__writes {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 12px 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.agent-panel__writes-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent-panel__writes-list {
+  color: var(--text-faint);
+}
 .agent-panel__compose {
   flex: 0 0 auto;
   padding: 10px 12px 12px;

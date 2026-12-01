@@ -132,7 +132,11 @@ fn run_of(workspace: &Path, meta: &RunMeta) -> TrustRun {
         secrets_removed: meta.secrets_removed,
         stopped_by: meta.stopped_by.clone(),
         outside_calls: meta.outside_calls.clone(),
-        can_undo: zone && meta.status == "ok" && !undone && !journal.is_empty(),
+        // A recipe that wrote directly, once it has finished well; or a chat
+        // that wrote, however it ended.
+        can_undo: !undone
+            && !journal.is_empty()
+            && ((zone && meta.status == "ok") || (meta.kind == "panel" && !matches!(meta.status.as_str(), "running" | "undone"))),
         wrote,
         undone: undone || meta.status == "undone",
     }
@@ -217,6 +221,30 @@ pub fn report(workspace: &Path) -> TrustReport {
     // Newest first.
     let metas = agent_run::list_runs(workspace);
     report_from(workspace, &metas, chrono::Utc::now().timestamp())
+}
+
+/// The notes one run created or changed, for the chat panel's "undo what
+/// this answer wrote". Empty when it wrote nothing or was already undone.
+#[tauri::command]
+pub async fn agent_run_writes(workspace: String, run_id: String) -> Result<Vec<String>, String> {
+    if run_id.is_empty() || !run_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("not a run id".into());
+    }
+    let run_dir = PathBuf::from(workspace).join(".solomd").join("agent-runs").join(run_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (journal, undone) = agent_zone::written(&run_dir);
+        let mut paths: Vec<String> = Vec::new();
+        if !undone {
+            for entry in journal {
+                if !paths.contains(&entry.path) {
+                    paths.push(entry.path);
+                }
+            }
+        }
+        paths
+    })
+    .await
+    .map_err(|e| format!("agent_run_writes join: {e}"))
 }
 
 /// Everything the trust page shows, in one call.

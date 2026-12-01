@@ -1105,6 +1105,11 @@ pub async fn ai_chat(app: AppHandle, request: ChatRequest) -> Result<String, Str
             ) {
                 Ok(h) => {
                     let h = Arc::new(h);
+                    // A chat that may write keeps a journal of what it
+                    // writes, so the whole answer can be undone as one step.
+                    if request.allow_write.unwrap_or(false) {
+                        super::agent_zone::begin_panel(&h.run_id, &h.dir);
+                    }
                     let _ = app.emit(
                         "solomd://ai-run-started",
                         RunStartedEvent {
@@ -1186,6 +1191,11 @@ pub async fn ai_chat(app: AppHandle, request: ChatRequest) -> Result<String, Str
             }
             other => Err(format!("unknown api_format: {other}")),
         };
+
+        // Save what the chat wrote, whatever way it ended.
+        if let Some(rh) = &run_handle {
+            super::agent_zone::end_panel(&rh.run_id);
+        }
 
         match &result {
             Ok((full_text, tokens_in, tokens_out)) => {
@@ -2269,7 +2279,7 @@ pub async fn run_chat_anthropic_loop(
                         Err(e) => (Value::String(e.clone()), Some(e)),
                     }
                 }
-                Some(ws) => match agent_tools::dispatch_tool(app, ws, name, args.clone()).await {
+                Some(ws) => match agent_tools::dispatch_tool_in_run(app, ws, name, args.clone(), run_handle.as_ref().map(|h| h.run_id.clone())).await {
                     Ok(v) => (v, None),
                     Err(e) => (Value::String(e.clone()), Some(e)),
                 },
@@ -2769,7 +2779,7 @@ pub async fn run_chat_openai_loop(
                         Err(e) => (Value::String(e.clone()), Some(e)),
                     }
                 }
-                Some(ws) => match agent_tools::dispatch_tool(app, ws, name, args.clone()).await {
+                Some(ws) => match agent_tools::dispatch_tool_in_run(app, ws, name, args.clone(), run_handle.as_ref().map(|h| h.run_id.clone())).await {
                     Ok(v) => (v, None),
                     Err(e) => (Value::String(e.clone()), Some(e)),
                 },

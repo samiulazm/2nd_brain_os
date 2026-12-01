@@ -1064,6 +1064,60 @@ mod tests {
         }
     }
 
+    /// A chat that may write keeps its own journal: not fenced, undone as
+    /// one step, and apart from a recipe run going in the same vault.
+    #[test]
+    fn a_chats_writes_are_journalled_apart_from_a_recipes() {
+        use super::super::{agent_tools, agent_zone};
+        let vault = std::env::temp_dir().join(format!("prodigy-chat-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Projects")).unwrap();
+        std::fs::write(vault.join("Projects/plan.md"), "# Plan\n").unwrap();
+        let dir = |id: &str| vault.join(".solomd").join("agent-runs").join(id);
+
+        // A recipe run is going, with room for two writes.
+        agent_zone::begin(&vault, "recipe-1", &dir("recipe-1"));
+        agent_tools::install_recipe_write_cap(&vault, 2);
+        // So is a chat.
+        agent_zone::begin_panel("chat-1", &dir("chat-1"));
+
+        agent_zone::with_run(Some("chat-1"), || {
+            // The chat may write where the user asked, outside the agent folders,
+            agent_tools::dispatch_tool_inner(&vault, "append_to_note", json!({ "path": "Projects/plan.md", "content": "- step one" })).unwrap();
+            agent_tools::dispatch_tool_inner(&vault, "write_note", json!({ "path": "Projects/new.md", "content": "# New\n" })).unwrap();
+            // and what it files is the user's own, not an agent's find.
+            let made = agent_tools::dispatch_tool_inner(&vault, "create_commitment", json!({ "title": "Call the venue" })).unwrap();
+            let raw = std::fs::read_to_string(vault.join(made["path"].as_str().unwrap())).unwrap();
+            assert!(!raw.contains("origin:") && !raw.contains("confirmed: false"), "{raw}");
+        });
+        // Three chat writes used up none of the recipe's allowance.
+        assert_eq!(agent_tools::current_recipe_write_cap(&vault).map(|(used, _)| used), Some(0));
+        // The recipe itself is still fenced and still counted (a refused write counts too).
+        let err = agent_tools::dispatch_tool_inner(&vault, "write_note", json!({ "path": "Projects/x.md", "content": "x" })).unwrap_err();
+        assert!(err.contains("brain/ and inbox/"), "{err}");
+        agent_tools::dispatch_tool_inner(&vault, "write_note", json!({ "path": "brain/briefs/today.md", "content": "# Brief\n" })).unwrap();
+
+        let chat = agent_zone::end_panel("chat-1");
+        let recipe = agent_zone::end(&vault);
+        agent_tools::clear_recipe_write_cap(&vault);
+        assert_eq!(
+            chat.iter().map(|w| (w.path.as_str(), w.action.as_str())).collect::<Vec<_>>(),
+            vec![("Projects/plan.md", "modified"), ("Projects/new.md", "created"), ("brain/commitments/call-the-venue.md", "created")]
+        );
+        assert_eq!(recipe.iter().map(|w| w.path.as_str()).collect::<Vec<_>>(), vec!["brain/briefs/today.md"]);
+
+        // Undoing the chat puts the user's note back and leaves the recipe's work.
+        let report = agent_zone::undo(&vault, &dir("chat-1")).unwrap();
+        assert_eq!((report.removed.len(), report.restored.len(), report.skipped.len()), (2, 1, 0), "{report:?}");
+        assert_eq!(std::fs::read_to_string(vault.join("Projects/plan.md")).unwrap(), "# Plan\n");
+        assert!(!vault.join("Projects/new.md").exists() && vault.join("brain/briefs/today.md").exists());
+
+        // Outside a chat run, nothing changed: a tool call with no run named is the recipe's or nobody's.
+        assert!(!agent_zone::in_panel());
+        agent_zone::with_run(Some("no-such-run"), || assert!(!agent_zone::in_panel()));
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
     #[test]
     fn the_user_decides_what_is_private() {
         let vault = std::env::temp_dir().join(format!("prodigy-privacy-cmd-{}", std::process::id()));
