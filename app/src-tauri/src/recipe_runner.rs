@@ -1485,6 +1485,9 @@ async fn run_recipe_chat_loop(
         request_id: None,
         max_seconds: Some(recipe.max_seconds),
         max_cost_usd: Some(recipe.max_cost_usd),
+        // Nobody is there to ask when a recipe runs. Its writes are held
+        // by the agent folders, the write limit and the journal instead.
+        ask_before_write: None,
     };
 
     // ----- 3. Pre-checkout agent branch + install write-cap -----

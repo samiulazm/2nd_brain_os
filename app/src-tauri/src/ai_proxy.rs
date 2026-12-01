@@ -272,6 +272,11 @@ pub struct ChatRequest {
     pub max_seconds: Option<u64>,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    /// When true, every write the model asks for waits for the user's yes
+    /// (see `ask_user`). Only a chat sets this: a recipe runs with nobody
+    /// there to ask, and writes only inside the agent folders.
+    #[serde(default)]
+    pub ask_before_write: Option<bool>,
     /// Optional caller-provided request id. When present, the backend uses
     /// this instead of `make_request_id()` so the frontend can wire its
     /// event listeners BEFORE invoking the command — closes a race where
@@ -2056,6 +2061,109 @@ fn permitted_tool_names(req: &ChatRequest) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Ask before each write
+// ---------------------------------------------------------------------------
+
+/// Shown to the user when the model asks for a write and the chat is set
+/// to ask first.
+#[derive(Debug, Clone, Serialize)]
+struct ApprovalEvent {
+    request_id: String,
+    tool_call_id: String,
+    tool: String,
+    args: Value,
+    /// For a note tool: does the note exist already (so it would be changed)?
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exists: Option<bool>,
+}
+
+/// Questions waiting for the user's answer, by `request:tool_call`.
+static APPROVALS: Lazy<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// How long a question waits before it counts as "no".
+const APPROVAL_WAIT: Duration = Duration::from_secs(600);
+
+/// Does this tool call need the user's yes first? Writes in the vault do,
+/// and so does an outside tool unless its server says it only reads.
+fn needs_approval(req: &ChatRequest, tool: &str) -> bool {
+    if !req.ask_before_write.unwrap_or(false) {
+        return false;
+    }
+    if super::mcp_client::is_outside(tool) {
+        return !super::mcp_client::load().find(tool).is_some_and(|(_, t)| t.read_only);
+    }
+    agent_tools::is_write_tool(tool)
+}
+
+/// Put the question to the user and wait. `false` when they say no, when
+/// the chat is cancelled, or when nobody answers in ten minutes: silence
+/// is never consent.
+async fn ask_user(
+    app: &AppHandle,
+    request_id: &str,
+    tool_call_id: &str,
+    tool: &str,
+    args: &Value,
+    workspace: Option<&std::path::Path>,
+    cancel: &AtomicBool,
+) -> bool {
+    let key = format!("{request_id}:{tool_call_id}");
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<bool>();
+    if let Ok(mut map) = APPROVALS.lock() {
+        map.insert(key.clone(), tx);
+    }
+    let exists = match (workspace, args.get("path").and_then(|p| p.as_str())) {
+        (Some(ws), Some(path)) if matches!(tool, "write_note" | "append_to_note" | "set_memory_status") => {
+            Some(ws.join(path).is_file())
+        }
+        _ => None,
+    };
+    let _ = app.emit(
+        "solomd://ai-approval-needed",
+        ApprovalEvent {
+            request_id: request_id.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            tool: tool.to_string(),
+            args: args.clone(),
+            exists,
+        },
+    );
+    let started = std::time::Instant::now();
+    let answer = loop {
+        match tokio::time::timeout(Duration::from_millis(250), &mut rx).await {
+            Ok(Ok(yes)) => break yes,
+            Ok(Err(_)) => break false,
+            Err(_) => {
+                if cancel.load(Ordering::SeqCst) || started.elapsed() > APPROVAL_WAIT {
+                    break false;
+                }
+            }
+        }
+    };
+    if let Ok(mut map) = APPROVALS.lock() {
+        map.remove(&key);
+    }
+    answer
+}
+
+/// The user's answer to "may the agent write this?".
+#[tauri::command]
+pub fn ai_approve_tool(request_id: String, tool_call_id: String, approved: bool) -> Result<(), String> {
+    let sender = APPROVALS
+        .lock()
+        .map_err(|_| "approvals are not available".to_string())?
+        .remove(&format!("{request_id}:{tool_call_id}"));
+    match sender {
+        Some(tx) => {
+            let _ = tx.send(approved);
+            Ok(())
+        }
+        None => Err("that question is no longer waiting for an answer".into()),
+    }
+}
+
 /// What a model is told about a tool: one of the app's own, or an outside
 /// tool the user connected.
 fn describe_tool(name: &str) -> Option<(String, Value)> {
@@ -2314,11 +2422,28 @@ pub async fn run_chat_anthropic_loop(
                 ));
             }
 
+            // A chat set to ask first: the write waits for the user's yes.
+            let declined = permitted.iter().any(|n| n == name)
+                && needs_approval(req, name)
+                && !ask_user(app, request_id, id, name, args, workspace.as_deref(), &cancel).await;
+            if needs_approval(req, name) {
+                if let Some(rh) = &run_handle {
+                    let _ = rh.append_trace(TraceStep {
+                        kind: "note".to_string(),
+                        text: Some(format!("asked the user before {name}: {}", if declined { "not allowed" } else { "allowed" })),
+                        ..Default::default()
+                    });
+                }
+            }
             let (result_value, error_str) = match &workspace {
                 // Not one of the tools this request was offered: refuse it
                 // here, whatever the model was talked into asking for.
                 _ if !permitted.iter().any(|n| n == name) => {
                     let err = format!("tool `{name}` is not available in this run");
+                    (Value::String(err.clone()), Some(err))
+                }
+                _ if declined => {
+                    let err = "the user did not allow this write. Do not try it again; tell them what you wanted to write and why.".to_string();
                     (Value::String(err.clone()), Some(err))
                 }
                 // A tool of a server the user connected: it needs no vault.
@@ -2814,11 +2939,28 @@ pub async fn run_chat_openai_loop(
                 ));
             }
 
+            // A chat set to ask first: the write waits for the user's yes.
+            let declined = permitted.iter().any(|n| n == name)
+                && needs_approval(req, name)
+                && !ask_user(app, request_id, id, name, args, workspace.as_deref(), &cancel).await;
+            if needs_approval(req, name) {
+                if let Some(rh) = &run_handle {
+                    let _ = rh.append_trace(TraceStep {
+                        kind: "note".to_string(),
+                        text: Some(format!("asked the user before {name}: {}", if declined { "not allowed" } else { "allowed" })),
+                        ..Default::default()
+                    });
+                }
+            }
             let (result_value, error_str) = match &workspace {
                 // Not one of the tools this request was offered: refuse it
                 // here, whatever the model was talked into asking for.
                 _ if !permitted.iter().any(|n| n == name) => {
                     let err = format!("tool `{name}` is not available in this run");
+                    (Value::String(err.clone()), Some(err))
+                }
+                _ if declined => {
+                    let err = "the user did not allow this write. Do not try it again; tell them what you wanted to write and why.".to_string();
                     (Value::String(err.clone()), Some(err))
                 }
                 // A tool of a server the user connected: it needs no vault.
@@ -3220,6 +3362,45 @@ fn find_event_boundary(buf: &str) -> Option<usize> {
 mod minimax_tests;
 
 #[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    fn req(ask: Option<bool>) -> ChatRequest {
+        serde_json::from_value(serde_json::json!({
+            "provider": "openai", "model": "m", "messages": [], "allow_write": true, "ask_before_write": ask
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_chat_that_asks_first_waits_for_a_yes_and_only_for_writes() {
+        // A recipe, or a chat with asking switched off: nothing waits.
+        assert!(!needs_approval(&req(None), "write_note"));
+        assert!(!needs_approval(&req(Some(false)), "write_note"));
+        let asking = req(Some(true));
+        for tool in ["write_note", "append_to_note", "create_commitment", "create_opportunity", "create_capture", "set_memory_status"] {
+            assert!(needs_approval(&asking, tool), "{tool}");
+        }
+        for tool in ["read_note", "search", "list_open_loops", "get_daily_brief", "get_person_brief"] {
+            assert!(!needs_approval(&asking, tool), "{tool}");
+        }
+        // An outside tool that is not known to only read is asked about too.
+        assert!(needs_approval(&asking, "mcp__nowhere__delete_everything"));
+    }
+
+    #[test]
+    fn an_answer_reaches_the_question_once_and_silence_is_a_no() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<bool>();
+        APPROVALS.lock().unwrap().insert("req-1:call-1".into(), tx);
+        ai_approve_tool("req-1".into(), "call-1".into(), true).unwrap();
+        assert_eq!(rx.try_recv(), Ok(true));
+        // The same question cannot be answered twice, and an unknown one not at all.
+        assert!(ai_approve_tool("req-1".into(), "call-1".into(), true).is_err());
+        assert!(ai_approve_tool("req-9".into(), "call-9".into(), true).is_err());
+    }
+}
+
+#[cfg(test)]
 mod ollama_tools_tests {
     #[test]
     fn only_a_missing_tool_ability_falls_back_to_plain_chat() {
@@ -3261,6 +3442,7 @@ mod tests {
             request_id: None,
             max_seconds: None,
             max_cost_usd: None,
+            ask_before_write: None,
         }
     }
 

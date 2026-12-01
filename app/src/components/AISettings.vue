@@ -1128,6 +1128,19 @@ function onProviderChange(ev: Event): void {
           <span class="ai-settings__hint">{{ t('agentSettings.allowWriteHint') }}</span>
         </span>
       </label>
+      <label class="ai-settings__row ai-settings__row--toggle">
+        <input
+          type="checkbox"
+          data-testid="agent-ask-first"
+          :checked="settingsStore.agentAskBeforeWrite"
+          :disabled="!settingsStore.agentAllowWrite"
+          @change="settingsStore.toggleAgentAskBeforeWrite()"
+        />
+        <span>
+          <span class="ai-settings__label">{{ t('agentSettings.askFirst') }}</span>
+          <span class="ai-settings__hint">{{ t('agentSettings.askFirstHint') }}</span>
+        </span>
+      </label>
 
       <div class="ai-settings__row">
         <label class="ai-settings__label" for="agent-loop-cap">{{ t('agentSettings.loopCap') }}</label>

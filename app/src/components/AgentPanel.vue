@@ -24,6 +24,7 @@ import { sanitizeRenderedHtml } from '../lib/sanitize-html';
 import { openRenderedLink } from '../lib/link-open';
 import { useFiles } from '../composables/useFiles';
 import { useI18n } from '../i18n';
+import { describeWrite, type ApprovalRequest } from '../lib/approval';
 import '../styles/panels.css';
 import Icons from './Icons.vue';
 
@@ -44,6 +45,29 @@ const { t } = useI18n();
 
 const draft = ref('');
 const errorMsg = ref<string | null>(null);
+// Writes the model asked for that wait for the user's yes, oldest first.
+const approvals = ref<ApprovalRequest[]>([]);
+// "Allow all for this answer": the request it was said for.
+const allowAllFor = ref<string | null>(null);
+
+async function answerApproval(req: ApprovalRequest, approved: boolean) {
+  approvals.value = approvals.value.filter((a) => a.tool_call_id !== req.tool_call_id);
+  try {
+    await invoke('ai_approve_tool', { requestId: req.request_id, toolCallId: req.tool_call_id, approved });
+  } catch {
+    /* the question already timed out or the chat was stopped */
+  }
+}
+
+function allowAll(req: ApprovalRequest) {
+  allowAllFor.value = req.request_id;
+  for (const waiting of [...approvals.value]) void answerApproval(waiting, true);
+}
+
+function writeSentence(req: ApprovalRequest): string {
+  const d = describeWrite(req);
+  return t(d.key, d.params);
+}
 // What the last answer wrote in the vault, so it can be undone as one step.
 const lastWrites = ref<{ runId: string; paths: string[] } | null>(null);
 const undoing = ref(false);
@@ -290,6 +314,8 @@ async function send() {
         // need explicit `allow_write: true`.
         tools: null,
         allow_write: settings.agentAllowWrite,
+        // Show each write and wait for a yes, unless the user switched that off.
+        ask_before_write: settings.agentAllowWrite && settings.agentAskBeforeWrite,
         tool_loop_cap: settings.agentToolLoopCap,
         workspace: workspace.currentFolder,
         request_id: requestId,
@@ -346,6 +372,7 @@ let unlistenError: UnlistenFn | null = null;
 let unlistenToolCall: UnlistenFn | null = null;
 let unlistenToolResult: UnlistenFn | null = null;
 let unlistenRunStarted: UnlistenFn | null = null;
+let unlistenApproval: UnlistenFn | null = null;
 
 onMounted(async () => {
   unlistenChunk = await listen<{ request_id: string; chunk: string }>(
@@ -369,6 +396,8 @@ onMounted(async () => {
       }
       agent.isStreaming = false;
       agent.currentRunId = null;
+      approvals.value = [];
+      allowAllFor.value = null;
       void loadWrites();
     },
   );
@@ -385,6 +414,8 @@ onMounted(async () => {
       if (last && last.role === 'assistant' && last.content === '') {
         agent.messages.pop();
       }
+      approvals.value = [];
+      allowAllFor.value = null;
       // A run that failed or was stopped half way may still have written.
       void loadWrites();
       if (e.payload.error !== 'cancelled') {
@@ -435,6 +466,15 @@ onMounted(async () => {
     });
     autoscroll();
   });
+  unlistenApproval = await listen<ApprovalRequest>('solomd://ai-approval-needed', (e) => {
+    if (!agent.currentRunId || e.payload.request_id !== agent.currentRunId) return;
+    if (allowAllFor.value === e.payload.request_id) {
+      void answerApproval(e.payload, true);
+      return;
+    }
+    approvals.value = [...approvals.value, e.payload];
+    autoscroll();
+  });
   unlistenRunStarted = await listen<{ request_id: string; run_id: string }>(
     'solomd://ai-run-started',
     (e) => {
@@ -445,6 +485,9 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  unlistenApproval?.();
+  // A question nobody can see any more is answered "no".
+  for (const waiting of approvals.value) void answerApproval(waiting, false);
   unlistenChunk?.();
   unlistenDone?.();
   unlistenError?.();
@@ -692,6 +735,25 @@ watch(stateKey, (k) => {
       </div>
 
       <div v-if="errorMsg" class="agent-panel__error">{{ errorMsg }}</div>
+
+      <div
+        v-for="req in approvals"
+        :key="req.tool_call_id"
+        class="agent-panel__ask"
+        data-testid="agent-approval"
+        role="group"
+        :aria-label="t('agent.askTitle')"
+      >
+        <div class="agent-panel__ask-title">{{ t('agent.askTitle') }}</div>
+        <div class="agent-panel__ask-what" data-approval="what">{{ writeSentence(req) }}</div>
+        <pre v-if="describeWrite(req).preview" class="agent-panel__ask-preview" data-approval="preview">{{ describeWrite(req).preview }}</pre>
+        <div class="agent-panel__ask-hint">{{ t('agent.askHint') }}</div>
+        <div class="agent-panel__ask-row">
+          <button class="rp-btn" type="button" data-approval="allow" @click="answerApproval(req, true)">{{ t('agent.askAllow') }}</button>
+          <button class="rp-btn" type="button" data-approval="deny" @click="answerApproval(req, false)">{{ t('agent.askDeny') }}</button>
+          <button class="rp-btn" type="button" data-approval="all" @click="allowAll(req)">{{ t('agent.askAllowAll') }}</button>
+        </div>
+      </div>
 
       <div v-if="lastWrites" class="agent-panel__writes" data-testid="agent-writes">
         <span class="agent-panel__writes-text">
@@ -1078,6 +1140,46 @@ watch(stateKey, (k) => {
 }
 
 /* --- Compose ------------------------------------------------------------- */
+.agent-panel__ask {
+  margin: 6px 12px 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  border: 1px solid var(--accent, var(--border));
+  border-radius: 6px;
+}
+.agent-panel__ask-title {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.agent-panel__ask-what {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.agent-panel__ask-preview {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  max-height: 160px;
+  overflow: auto;
+  font: inherit;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  background: var(--bg-elev);
+  border-radius: 4px;
+}
+.agent-panel__ask-hint {
+  margin-top: 6px;
+  color: var(--text-faint);
+}
+.agent-panel__ask-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
 .agent-panel__writes {
   display: flex;
   align-items: center;

@@ -1373,6 +1373,8 @@ mod tests {
             "outside_tools_allow", "outside_tools_save", "outside_tools_connect", "outside_tools_set_mode", "outside_tools_set_secret",
             // Opening a page to the home network is the user's switch.
             "phone_capture_set_enabled", "phone_capture_new_link", "phone_capture_state",
+            // "May the agent write this?" is answered by the user, never by an agent.
+            "ai_approve_tool", "approve_tool", "approve_write",
             // How good a brief was is the user's to say.
             "brain_rate_brief", "rate_brief", "brain_brief_rating",
             // The calendar address is the user's to give and to take away.

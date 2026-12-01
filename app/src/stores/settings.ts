@@ -403,6 +403,9 @@ interface Settings {
   // v4.0 pillar 1: when true, the agent can call write_note / append_to_note
   // from chat. Default off — the agent is read-only by default.
   agentAllowWrite: boolean;
+  // With writing allowed: show each write and wait for the user's yes.
+  // On by default. Whatever is written can also be undone afterwards.
+  agentAskBeforeWrite: boolean;
   // v4.0 pillar 1: max number of LLM ↔ tool round-trips per chat turn.
   // Cap protects against a runaway tool loop. C3.2 default is 8.
   agentToolLoopCap: number;
@@ -1027,6 +1030,7 @@ function defaults(): Settings {
     // once before setting the marker on disk.
     v4AgentPanelMigrated: true,
     agentAllowWrite: false,
+    agentAskBeforeWrite: true,
     agentToolLoopCap: 8,
     sideSidebarWidth: 260,
     fileTreeWidth: 260,
@@ -2101,6 +2105,10 @@ export const useSettingsStore = defineStore('settings', {
     },
     toggleAgentAllowWrite() {
       this.agentAllowWrite = !this.agentAllowWrite;
+      this.persist();
+    },
+    toggleAgentAskBeforeWrite() {
+      this.agentAskBeforeWrite = !this.agentAskBeforeWrite;
       this.persist();
     },
     setAgentToolLoopCap(n: number) {

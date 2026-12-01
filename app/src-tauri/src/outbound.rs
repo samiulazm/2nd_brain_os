@@ -197,6 +197,7 @@ mod tests {
             request_id: None,
             max_seconds,
             max_cost_usd,
+            ask_before_write: None,
         }
     }
 

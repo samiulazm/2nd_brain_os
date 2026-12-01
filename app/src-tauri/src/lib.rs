@@ -532,6 +532,7 @@ pub fn run() {
             phone_capture::phone_capture_new_link,
             trust::trust_report,
             trust::agent_run_writes,
+            ai_proxy::ai_approve_tool,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
             agent_trace::agent_trace_replay_from,
