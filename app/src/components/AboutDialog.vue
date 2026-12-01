@@ -7,6 +7,7 @@ import BrandMark from './BrandMark.vue';
 import Icons from './Icons.vue';
 import SupportDialog from './SupportDialog.vue';
 import { useI18n } from '../i18n';
+import { useSettingsStore } from '../stores/settings';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
 import { UPSTREAM_SERVICES_ENABLED } from '../lib/brand';
 import { checkOwnUpdate, releasesPage, type OwnUpdate } from '../lib/own-update';
@@ -20,7 +21,8 @@ import {
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 
-const { lang } = useI18n();
+const { lang, t } = useI18n();
+const settings = useSettingsStore();
 const isZh = computed(() => String(lang.value || '').startsWith('zh'));
 
 const supportOpen = ref(false);
@@ -28,26 +30,30 @@ const activeBadge = computed(() => badgeInfo(supporterRecord.value.active, isZh.
 
 const VERSION = ref('…');
 
-// The update check: asked when the user clicks, never by itself.
+// The update check: asked when the user clicks, and once a day when the
+// user turned on "check for updates automatically" (App.vue).
 const checking = ref(false);
 const update = ref<OwnUpdate | null>(null);
 const updateText = computed(() => {
-  if (checking.value) return 'Asking GitHub…';
+  if (checking.value) return t('about.asking');
   switch (update.value?.kind) {
     case 'newer':
-      return `Version ${update.value.version} is available.`;
+      return t('about.newer', { v: update.value.version });
     case 'current':
-      return 'You have the newest version.';
+      return t('about.current');
     case 'none':
-      return 'No release has been published yet.';
+      return t('about.none');
     case 'limited':
-      return 'GitHub is limiting requests from this network right now. Try again in an hour, or open the releases page.';
+      return t('about.limited');
     case 'failed':
-      return 'The check did not get an answer. You can open the releases page instead.';
+      return t('about.failed');
     default:
       return '';
   }
 });
+const updateNote = computed(() =>
+  t(settings.autoCheckUpdate ? 'about.noteAuto' : 'about.noteManual', { setting: t('settings.autoCheckUpdate') }),
+);
 async function checkUpdate() {
   if (checking.value) return;
   checking.value = true;
@@ -172,16 +178,13 @@ async function visit(url: string) {
         </button>
       </div>
 
-      <p class="about__tagline">A second brain that reads your notes and tells you what matters.</p>
+      <p class="about__tagline">{{ t('about.tagline') }}</p>
 
-      <p class="about__desc">
-        Your notes stay plain Markdown files on this computer. Agents find what you promised and what you are
-        waiting for, and write a brief each morning. Nothing is sent anywhere except to the model you chose.
-      </p>
+      <p class="about__desc">{{ t('about.desc') }}</p>
 
       <div class="about__update">
         <button class="about__check" type="button" data-testid="about-check-update" :disabled="checking" @click="checkUpdate">
-          Check for updates
+          {{ t('about.checkUpdate') }}
         </button>
         <button
           v-if="update?.kind === 'newer'"
@@ -190,7 +193,7 @@ async function visit(url: string) {
           data-testid="about-open-release"
           @click="visit(update.url)"
         >
-          Open the download page
+          {{ t('about.openRelease') }}
         </button>
         <button
           v-if="update?.kind === 'limited' || update?.kind === 'failed'"
@@ -199,10 +202,10 @@ async function visit(url: string) {
           data-testid="about-open-releases"
           @click="visit(releasesPage())"
         >
-          Open the releases page
+          {{ t('about.openReleases') }}
         </button>
         <div v-if="updateText" class="about__update-text" data-testid="about-update-text" role="status">{{ updateText }}</div>
-        <div class="about__update-note">Asks GitHub for the newest release when you click. It never checks by itself.</div>
+        <div class="about__update-note" data-testid="about-update-note">{{ updateNote }}</div>
       </div>
 
       <div v-if="UPSTREAM_SERVICES_ENABLED" class="about__links">
