@@ -427,6 +427,23 @@ export function mailImportMessage(m: MailImport): { key: string; n: number; kind
   return { key: 'home.mailNothing', n: m.unreadable, kind: 'info' };
 }
 
+/** Phone capture as the app reports it (phone_capture_state). */
+export interface PhoneCapture {
+  enabled: boolean;
+  running: boolean;
+  /** The link to open on the phone; absent while off or with no local network. */
+  url?: string;
+  local_only: boolean;
+  error?: string;
+}
+
+/** The one line under the phone button, as a translation key. */
+export function phoneLine(p: PhoneCapture | null): string {
+  if (!p || !p.enabled) return 'home.phoneHintOff';
+  if (p.error) return 'home.phoneHintError';
+  return p.url ? 'home.phoneHintOn' : 'home.phoneNoNetwork';
+}
+
 /** One calendar event, as the app holds it. */
 export interface CalendarEvent {
   day: number;

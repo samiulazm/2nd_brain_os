@@ -1005,6 +1005,8 @@ watchEffect(() => {
   // the "I 503 when no folder is open" contract, so they read from
   // independent state but get pushed together.
   invoke('rest_set_workspace', { folder: folder ?? null }).catch(() => {});
+  // Phone capture, if the user left it on, comes back up with the app.
+  invoke('phone_capture_state').catch(() => {});
 });
 
 // Prodigy Brain: hand the open vault to the recipe scheduler straight away.

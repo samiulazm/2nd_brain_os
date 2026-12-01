@@ -327,11 +327,11 @@ fn cleanup_port_token(app: &AppHandle) {
 // dev_bridge::handle_conn. Single route, no chunked encoding, no keep-alive.
 // ---------------------------------------------------------------------------
 
-struct Request {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
 async fn handle_conn(mut stream: TcpStream, _app: AppHandle) -> Result<(), String> {
@@ -978,7 +978,7 @@ fn local_offset_seconds() -> i64 {
 // Hand-rolled minimal HTTP/1.1 reader/writer. Same structure as dev_bridge.
 // ---------------------------------------------------------------------------
 
-async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 1024];
     let header_end;

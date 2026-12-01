@@ -146,6 +146,9 @@ mod calendar;
 // Prodigy Brain — outside tools: the app as an MCP client.
 #[path = "mcp_client.rs"]
 mod mcp_client;
+// Prodigy Brain — a capture page for a phone on the same Wi-Fi.
+#[path = "phone_capture.rs"]
+mod phone_capture;
 #[path = "on_change_runner.rs"]
 mod on_change_runner;
 // Prodigy Brain — background presence: settings and quiet hours, then the
@@ -974,6 +977,9 @@ pub fn run_with(initial_file: Option<String>) {
             mcp_client::outside_tools_allow,
             mcp_client::outside_tools_set_mode,
             mcp_client::outside_tools_set_secret,
+            phone_capture::phone_capture_state,
+            phone_capture::phone_capture_set_enabled,
+            phone_capture::phone_capture_new_link,
             trust::trust_report,
             presence_tray::presence_get,
             presence_tray::presence_set,

@@ -31,6 +31,7 @@ import { useTrustView } from '../composables/useTrustView';
 import { useI18n } from '../i18n';
 import HomeSetup from './HomeSetup.vue';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { QR_MAX_BYTES, qrMatrix, qrSvgPath } from '../lib/qr';
 import {
   HOME_ON_LAUNCH_KEY,
   STARTER_RECIPES,
@@ -47,6 +48,8 @@ import {
   looksLikeFeedAddress,
   mailImportMessage,
   type MailImport,
+  phoneLine,
+  type PhoneCapture,
   peopleOnHome,
   personCounts,
   type CalendarStatus,
@@ -108,6 +111,19 @@ const calendarAddress = ref('');
 const calendarBusy = ref(false);
 const calendarError = ref('');
 const importingMail = ref(false);
+// Capture from the phone: a page this computer serves on the home Wi-Fi.
+const phone = ref<PhoneCapture | null>(null);
+const phonePanel = ref(false);
+const phoneBusy = ref(false);
+const phoneCode = computed(() => {
+  const url = phone.value?.url;
+  if (!url || new TextEncoder().encode(url).length > QR_MAX_BYTES) return null;
+  try {
+    return qrSvgPath(qrMatrix(url));
+  } catch {
+    return null;
+  }
+});
 // The vault scan.
 const scanPlan = ref<ScanPlan | null>(null);
 const scanSize = ref(0);
@@ -177,6 +193,7 @@ async function refresh() {
     followUps.value = f;
     people.value = peopleOnHome(p);
     calendar.value = c;
+    phone.value = await invoke<PhoneCapture>('phone_capture_state').catch(() => null);
     if (openPerson.value && !people.value.some((x) => x.name === openPerson.value)) {
       openPerson.value = '';
       personBrief.value = null;
@@ -392,6 +409,32 @@ async function addMail() {
     toasts.error(String(e));
   } finally {
     importingMail.value = false;
+  }
+}
+
+async function phoneCommand(command: string, args: Record<string, unknown>, done: string) {
+  if (phoneBusy.value) return;
+  phoneBusy.value = true;
+  try {
+    phone.value = await invoke<PhoneCapture>(command, args);
+    if (phone.value?.error) toasts.error(t('home.phoneError', { error: phone.value.error }));
+    else toasts.success(t(done));
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    phoneBusy.value = false;
+  }
+}
+const phoneOn = () => phoneCommand('phone_capture_set_enabled', { enabled: true }, 'home.phoneOnToast');
+const phoneOff = () => phoneCommand('phone_capture_set_enabled', { enabled: false }, 'home.phoneOffToast');
+const phoneNewLink = () => phoneCommand('phone_capture_new_link', {}, 'home.phoneNewToast');
+async function copyPhoneLink() {
+  if (!phone.value?.url) return;
+  try {
+    await navigator.clipboard.writeText(phone.value.url);
+    toasts.success(t('home.phoneCopied'));
+  } catch (e) {
+    toasts.error(String(e));
   }
 }
 
@@ -775,6 +818,61 @@ onBeforeUnmount(() => {
             {{ t('home.mailAdd') }}
           </button>
           <span class="home__hint">{{ t('home.mailHint') }}</span>
+        </div>
+        <div class="home__row">
+          <button
+            class="home__btn"
+            type="button"
+            data-testid="home-phone"
+            :aria-expanded="phonePanel"
+            @click="phonePanel = !phonePanel"
+          >
+            {{ t('home.phoneOpen') }}
+          </button>
+          <span class="home__hint" data-phone="line">{{ t(phoneLine(phone)) }}</span>
+        </div>
+        <div v-if="phonePanel" class="home__phone" data-testid="home-phone-panel">
+          <p class="home__reason">{{ t('home.phoneIntro') }}</p>
+          <template v-if="phone?.enabled">
+            <p v-if="phone.error" class="home__reason" data-phone="error">{{ t('home.phoneError', { error: phone.error }) }}</p>
+            <template v-else-if="phone.url">
+              <p class="home__hint">{{ t('home.phoneScan') }}</p>
+              <svg
+                v-if="phoneCode"
+                class="home__qr"
+                data-phone="code"
+                role="img"
+                :aria-label="t('home.phoneCodeLabel')"
+                :viewBox="`0 0 ${phoneCode.size} ${phoneCode.size}`"
+                shape-rendering="crispEdges"
+              >
+                <rect :width="phoneCode.size" :height="phoneCode.size" fill="#fff" />
+                <path :d="phoneCode.path" fill="#000" />
+              </svg>
+              <code class="home__phone-link" data-phone="link">{{ phone.url }}</code>
+            </template>
+            <p v-else class="home__reason" data-phone="no-network">{{ t('home.phoneNoNetwork') }}</p>
+            <p class="home__hint">{{ t('home.phoneWarn') }}</p>
+            <div class="home__row">
+              <button v-if="phone.url" class="home__btn" type="button" data-phone="copy" @click="copyPhoneLink">
+                {{ t('home.phoneCopy') }}
+              </button>
+              <button class="home__btn" type="button" data-phone="new" :disabled="phoneBusy" @click="phoneNewLink">
+                {{ t('home.phoneNewLink') }}
+              </button>
+              <button class="home__btn" type="button" data-phone="off" :disabled="phoneBusy" @click="phoneOff">
+                {{ t('home.phoneTurnOff') }}
+              </button>
+            </div>
+          </template>
+          <template v-else>
+            <p class="home__hint">{{ t('home.phoneWarn') }}</p>
+            <div class="home__row">
+              <button class="home__btn home__btn--primary" type="button" data-phone="on" :disabled="phoneBusy" @click="phoneOn">
+                {{ t('home.phoneTurnOn') }}
+              </button>
+            </div>
+          </template>
         </div>
       </section>
 
@@ -1291,6 +1389,26 @@ onBeforeUnmount(() => {
 .home__input {
   margin-top: 6px;
   resize: none;
+}
+.home__phone {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.home__qr {
+  display: block;
+  width: 190px;
+  height: 190px;
+  margin: 10px 0 8px;
+  border-radius: 6px;
+}
+.home__phone-link {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  user-select: all;
 }
 .home__foot {
   margin-top: 32px;
