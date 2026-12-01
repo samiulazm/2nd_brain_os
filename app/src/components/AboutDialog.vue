@@ -157,7 +157,7 @@ async function visit(url: string) {
     <!-- Empty header slot keeps DsModal's × close button without a title bar,
          since the About content is centered branding rather than a labelled
          form. -->
-    <template #header><span class="about__hdr" aria-label="About Prodigy Brain"></span></template>
+    <template #header><span class="about__hdr" :aria-label="t('help.about')"></span></template>
 
     <div class="about">
       <div class="about__brand">
