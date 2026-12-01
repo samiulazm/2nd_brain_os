@@ -236,6 +236,20 @@ export function costText(usd: number): string {
 // First-run setup
 // ---------------------------------------------------------------------------
 
+/** A goal that looks like it is drifting, with the question to ask (`brain_goal_questions`). */
+export interface GoalQuestion {
+  title: string;
+  path: string;
+  open: number;
+  quiet_days: number | null;
+  postponed: number;
+  question?: string;
+}
+
+/** The answers a goal question takes, in the order they are shown. */
+export const GOAL_ANSWERS = ['keep', 'pause', 'let_go'] as const;
+export type GoalAnswer = (typeof GOAL_ANSWERS)[number];
+
 /** What the setup panel knows about a folder. */
 export interface SetupState {
   /** How many goal notes the folder has. */

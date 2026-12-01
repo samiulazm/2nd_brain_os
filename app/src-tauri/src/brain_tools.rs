@@ -335,6 +335,63 @@ pub fn goals_markdown(workspace: &Path) -> String {
     brain_core::recent::goals_markdown(workspace)
 }
 
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `{{week}}` for a recipe prompt: the review of the last seven days,
+/// assembled by code from the memory notes. Also what is saved when no
+/// model can be reached.
+pub fn weekly_review_markdown(workspace: &Path) -> String {
+    use brain_core::review;
+    review::review_markdown(&review::weekly_review(workspace, memory::today_days(), now_secs()))
+}
+
+/// The week as the app counted it, with the note it would save.
+#[tauri::command]
+pub async fn brain_weekly_review(workspace: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        use brain_core::review;
+        let week = review::weekly_review(&ws, memory::today_days(), now_secs());
+        let markdown = review::review_markdown(&week);
+        let mut out = serde_json::to_value(&week).map_err(|e| e.to_string())?;
+        out["markdown"] = Value::String(markdown);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("brain_weekly_review join: {e}"))?
+}
+
+/// Goals that look like they are drifting, each with the question to put
+/// to the user. For Home.
+#[tauri::command]
+pub async fn brain_goal_questions(workspace: String) -> Result<Vec<brain_core::review::GoalWeek>, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || brain_core::review::goal_questions(&ws, memory::today_days()))
+        .await
+        .map_err(|e| format!("brain_goal_questions join: {e}"))
+}
+
+/// The user's answer about a goal: `keep`, `pause` or `let_go`. A command
+/// for the app's screens and never an agent tool: an agent may notice that
+/// a goal has gone quiet, but only the user decides what that means.
+#[tauri::command]
+pub async fn brain_goal_answer(workspace: String, path: String, answer: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || answer_goal(&ws, &path, &answer))
+        .await
+        .map_err(|e| format!("brain_goal_answer join: {e}"))?
+}
+
+fn answer_goal(workspace: &Path, path: &str, answer: &str) -> Result<Value, String> {
+    let abs = memory::resolve_existing(workspace, path)?;
+    brain_core::review::answer_goal(workspace, &abs, answer)
+}
+
 fn list_review_queue(workspace: &Path, args: &Value) -> Result<Value, String> {
     let items = memory::review_queue(workspace, flag(args, "include_resolved"));
     Ok(json!({ "count": items.len(), "review": items }))
@@ -733,6 +790,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_goal_question_is_answered_by_the_user_only() {
+        let vault = std::env::temp_dir().join(format!("prodigy-goal-answer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("brain/goals")).unwrap();
+        std::fs::write(
+            vault.join("brain/goals/publish-the-guide.md"),
+            "---\ntype: goal\ntitle: \"Publish the guide\"\nstatus: active\ncreated: 2026-01-05\n---\n# Publish the guide\n",
+        )
+        .unwrap();
+        let today = memory::today_days();
+        let questions = brain_core::review::goal_questions(&vault, today);
+        assert_eq!(questions.len(), 1, "an old goal with nothing recorded for it");
+        assert!(questions[0].question.as_deref().unwrap().ends_with("Is it still a goal?"));
+        assert!(weekly_review_markdown(&vault).contains("## Goals that got no attention"));
+
+        assert!(answer_goal(&vault, "../outside.md", "keep").is_err());
+        assert_eq!(answer_goal(&vault, "brain/goals/publish-the-guide.md", "pause").unwrap()["status"], "paused");
+        assert!(brain_core::review::goal_questions(&vault, today).is_empty());
+        assert!(!goals_markdown(&vault).contains("Publish the guide"), "a paused goal is not handed to agents");
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
     fn the_user_decides_what_is_private() {
         let vault = std::env::temp_dir().join(format!("prodigy-privacy-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&vault);
@@ -905,6 +985,8 @@ mod tests {
             "brain_feedback", "give_feedback", "feedback", "create_goal", "brain_create_goal", "save_profile",
             // What is private is the user's to say, never an agent's.
             "brain_privacy_set_folders", "privacy_set_folders", "brain_privacy_mark", "privacy_mark", "set_privacy",
+            // A goal is changed by the user's answer and by nothing else.
+            "brain_goal_answer", "answer_goal", "goal_answer",
         ] {
             assert!(dispatch(&vault, name, &json!({})).is_none(), "{name} must not be an agent tool");
             assert!(descriptor(name).is_none());

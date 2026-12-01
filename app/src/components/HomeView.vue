@@ -38,6 +38,9 @@ import {
   defaultScanSize,
   duePhrase,
   feedbackChoices,
+  GOAL_ANSWERS,
+  type GoalAnswer,
+  type GoalQuestion,
   scanActive,
   scanSizes,
   setupSeen,
@@ -76,6 +79,8 @@ const captureText = ref('');
 const capturing = ref(false);
 const resolving = ref('');
 const summary = ref<FeedbackSummary | null>(null);
+// Goals that look like they are drifting, each with a question.
+const goalQuestions = ref<GoalQuestion[]>([]);
 const answering = ref('');
 // The vault scan.
 const scanPlan = ref<ScanPlan | null>(null);
@@ -131,6 +136,9 @@ async function refresh() {
     brief.value = b;
     review.value = r.review ?? [];
     summary.value = s;
+    goalQuestions.value = await invoke<GoalQuestion[]>('brain_goal_questions', { workspace: folder.value }).catch(
+      () => [],
+    );
     if (!scanActive(scan.value)) void loadScanPlan();
     if (loops.value) await loadLoops();
     failed.value = '';
@@ -299,6 +307,21 @@ async function answer(item: BriefItem, feedback: Feedback) {
   }
 }
 
+/** The user's answer about a goal. Nothing else ever changes a goal. */
+async function answerGoal(goal: GoalQuestion, choice: GoalAnswer) {
+  if (!folder.value || answering.value) return;
+  answering.value = goal.path;
+  try {
+    await invoke('brain_goal_answer', { workspace: folder.value, path: goal.path, answer: choice });
+    toasts.success(t('home.goalQDone_' + choice));
+    await refresh();
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    answering.value = '';
+  }
+}
+
 function due(loop: OpenLoop): string {
   const phrase = duePhrase(loop.days_until_due);
   return t(phrase.key, { n: phrase.n });
@@ -432,6 +455,30 @@ onBeforeUnmount(() => {
         >
           {{ showAll ? t('home.showFewer') : t('home.showAll', { n: moreCount }) }}
         </button>
+      </section>
+
+      <!-- A goal that got no attention: asked about, never judged -->
+      <section v-if="goalQuestions.length" class="home__section" aria-labelledby="home-goal-q" data-testid="home-goal-questions">
+        <h2 id="home-goal-q" class="home__h2">{{ t('home.goalQHeading') }}</h2>
+        <article v-for="goal in goalQuestions" :key="goal.path" class="home__item">
+          <div class="home__item-head">
+            <button class="home__link" type="button" @click="openNote(goal.path)">{{ goal.title }}</button>
+          </div>
+          <p class="home__reason">{{ goal.question }}</p>
+          <div class="home__answers" role="group" :aria-label="t('home.goalQHeading')">
+            <button
+              v-for="choice in GOAL_ANSWERS"
+              :key="choice"
+              class="home__answer"
+              type="button"
+              :data-goal-answer="choice"
+              :disabled="answering === goal.path"
+              @click="answerGoal(goal, choice)"
+            >
+              {{ t('home.goalQ_' + choice) }}
+            </button>
+          </div>
+        </article>
       </section>
 
       <!-- 2. Capture -->

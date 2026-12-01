@@ -141,7 +141,7 @@ pub fn fm_str(fm: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn fm_num(fm: &Value, key: &str) -> Option<f64> {
+pub(crate) fn fm_num(fm: &Value, key: &str) -> Option<f64> {
     match fm.get(key)? {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse().ok(),
@@ -1533,7 +1533,7 @@ pub fn review_queue(workspace: &Path, include_resolved: bool) -> Vec<Value> {
 }
 
 /// Rewrite front-matter keys of a note in place, leaving the rest as it is.
-fn update_fm(path: &Path, raw: &str, changes: &[(&str, Option<&str>)]) -> Result<(), String> {
+pub(crate) fn update_fm(path: &Path, raw: &str, changes: &[(&str, Option<&str>)]) -> Result<(), String> {
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let (fm, body) = workspace::split_front_matter(raw);
     let mut fm = fm
@@ -1705,11 +1705,17 @@ pub fn give_feedback(workspace: &Path, path: &Path, feedback: &str) -> Result<Va
         };
 
     let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    // How often this item has been put off. Three of them on the work for
+    // one goal is what makes the weekly review ask about the goal.
+    let put_off = (fm_num(&obj.frontmatter, "snoozed_times").unwrap_or(0.0) as i64 + 1).to_string();
     let mut changes: Vec<(&str, Option<&str>)> = Vec::new();
     if let Some(s) = status {
         changes.push(("status", Some(s)));
         // Leaving "snoozed" clears the date it was waiting for.
         changes.push(("snooze_until", snooze));
+    }
+    if feedback == "later" {
+        changes.push(("snoozed_times", Some(&put_off)));
     }
     if let Some(r) = record {
         changes.push(("feedback", Some(r)));
@@ -1871,7 +1877,7 @@ pub fn allowed_statuses(kind: &str) -> &'static [&'static str] {
     match kind {
         "commitment" => &["open", "waiting", "snoozed", "done", "dropped"],
         "opportunity" => &["active", "snoozed", "acted", "expired", "dismissed"],
-        "goal" => &["active", "paused", "done"],
+        "goal" => &["active", "paused", "done", "dropped"],
         _ => &["active", "archived"],
     }
 }

@@ -882,9 +882,11 @@ pub async fn run_recipe(
     // `{{recent_notes}}` and `{{goals}}`: facts the app can state, so a
     // recipe does not spend model turns (and tools) finding them out.
     type Gather = fn(&Path) -> String;
-    let gathered: [(&str, Gather); 2] = [
+    let gathered: [(&str, Gather); 3] = [
         ("recent_notes", super::brain_tools::recent_notes_markdown),
         ("goals", super::brain_tools::goals_markdown),
+        // The week as the app counted it: the weekly review only words it.
+        ("week", super::brain_tools::weekly_review_markdown),
     ];
     for (name, gather) in gathered {
         if !recipe.uses_var(name) {
@@ -895,9 +897,12 @@ pub async fn run_recipe(
             ctx.vars.insert(name.to_string(), text);
         }
     }
+    // What is saved if no model can be reached: the brief or the review as
+    // the app assembled it, whichever this recipe is about.
+    let assembled = brief.clone().or_else(|| ctx.vars.get("week").cloned());
     let output = recipe.resolved_output(&ctx).map(|path| RunOutput {
         path,
-        fallback: brief.clone(),
+        fallback: assembled,
     });
     // The prompt carries text gathered from the vault (the brief, the
     // goals), so obvious secrets are taken out of it like out of any tool

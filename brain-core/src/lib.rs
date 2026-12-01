@@ -21,4 +21,5 @@ pub mod brief;
 pub mod privacy;
 pub mod redact;
 pub mod recent;
+pub mod review;
 pub mod memory;

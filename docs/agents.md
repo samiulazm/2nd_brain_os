@@ -95,6 +95,7 @@ is fine.
 | `{{recipe}}`      | This recipe's `name:` (handy for self-reference inside prompts)         | All triggers        |
 | `{{brief}}`       | Today's brief, assembled by the app from the memory notes (see "Recipes without tools") | All triggers |
 | `{{recent_notes}}` | Your notes that changed in the last 7 days, newest first, one path per line with its age. At most 30; notes under `brain/`, empty notes and notes over 100 KB are left out. `(none)` when nothing changed | All triggers |
+| `{{week}}` | The review of the last seven days as the app assembled it from the memory notes: what was made, closed and lost, which goals moved, which got no attention (as a question), and a plan. The weekly review recipe only rewords it. |
 | `{{goals}}`       | Your active goals (notes with `type: goal`), one per line, with the `why` when the note has one. `(none recorded)` when there are none | All triggers |
 
 ---

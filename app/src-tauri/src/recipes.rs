@@ -1465,6 +1465,20 @@ tools:
     }
 
     #[test]
+    fn the_bundled_weekly_review_needs_no_tools() {
+        let r = parse_recipe(include_str!("../cookbook/15-brain-weekly-review.yml"), None).expect("bundled review parses");
+        assert_eq!(r.trigger, TriggerKind::Schedule);
+        assert_eq!(r.write_mode, WriteMode::Zone);
+        assert!(r.tools.is_empty(), "the model only words the review: {:?}", r.tools);
+        assert!(r.uses_var("week"));
+        assert_eq!(r.output.as_deref(), Some("brain/reviews/{{date:YYYY-WW}}.md"));
+        let mut ctx = TriggerCtx { workspace: PathBuf::from("/vault"), ..Default::default() };
+        ctx.vars.insert("week".into(), "# Weekly review, the 7 days to Tuesday".into());
+        let prompt = r.resolved_prompt(&ctx);
+        assert!(prompt.contains("# Weekly review, the 7 days to Tuesday") && !prompt.contains("{{"), "{prompt}");
+    }
+
+    #[test]
     fn the_bundled_radar_is_handed_its_facts() {
         let r = parse_recipe(include_str!("../cookbook/13-opportunity-radar.yml"), None).expect("bundled radar parses");
         assert_eq!(r.trigger, TriggerKind::Schedule);
