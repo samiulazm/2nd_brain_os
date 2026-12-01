@@ -13,7 +13,7 @@ The page **What the agents did** (at the bottom of Home) shows the same thing fo
 | Local model (Ollama) | Your own computer | Same as above | Same as above | No |
 | Calendar | The calendar address you gave | A request for the calendar file. Nothing about your notes | At most every 30 minutes, while connected | No |
 | Outside tools (MCP servers) | The program you connected, and whatever it talks to | The arguments of a tool call, with secrets removed | When an agent uses a tool you ticked | No. Nothing until you tick a tool |
-| Check for updates | GitHub | A request for the newest release. Nothing about you | Only when you click | Not automatic |
+| Check for updates | GitHub | A request for the newest release. Nothing about you | When you click, or once a day if you turn on "Check for updates automatically" | No. The automatic check is off until you turn it on |
 | Phone capture | Nothing goes out. Your phone sends to this computer | What you type on the phone, over your home network, not encrypted | While switched on | No |
 | Sync (WebDAV, Git, cloud drives) | The server you set up | Your notes | When you sync | No |
 | Grammar check (LanguageTool) | Your own server, or languagetool.org | The text being checked | While on | No |

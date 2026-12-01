@@ -1962,6 +1962,13 @@ onMounted(async () => {
 
 async function checkForUpdatesNow(): Promise<void> {
   try {
+    // The original project's feed is off: ask this app's own releases.
+    const { UPSTREAM_SERVICES_ENABLED } = await import('./lib/brand');
+    if (!UPSTREAM_SERVICES_ENABLED) {
+      const { autoCheckOwnUpdate } = await import('./composables/useUpdateCheck');
+      await autoCheckOwnUpdate();
+      return;
+    }
     const { checkForUpdateOnStartup } = await import('./lib/check-update');
     const { runDirectUpdateInstall } = await import('./composables/useUpdateCheck');
     const result = await checkForUpdateOnStartup();

@@ -2,9 +2,10 @@
  * Prodigy Brain's own update check.
  *
  * The update feed of the project this app was forked from is switched off
- * (`UPSTREAM_SERVICES_ENABLED`). This asks one question of one place, and
- * only when the user clicks: what is the newest release in Prodigy Brain's
- * own repository? Nothing about the user or their notes is sent; the
+ * (`UPSTREAM_SERVICES_ENABLED`). This asks one question of one place, when
+ * the user clicks, or once a day if they turned on "check for updates
+ * automatically" (off by default): what is the newest release in Prodigy
+ * Brain's own repository? Nothing about the user or their notes is sent; the
  * request carries nothing but the address.
  */
 import { OWN_REPO } from './brand';
@@ -33,6 +34,19 @@ export function isNewer(latest: string, current: string): boolean {
     if (x !== y) return x > y;
   }
   return false;
+}
+
+const DAY_MS = 24 * 3600 * 1000;
+
+/**
+ * Is the daily check due? `last` is the stored time of the last check that
+ * got an answer; nothing stored, or a time in the future (the clock was set
+ * back), means yes.
+ */
+export function dueForDailyCheck(last: string | null, now: number): boolean {
+  const at = Number(last);
+  if (!last || !Number.isFinite(at) || at <= 0 || at > now) return true;
+  return now - at >= DAY_MS;
 }
 
 /** The page a person opens to get a release. Never an address taken on trust from the reply. */

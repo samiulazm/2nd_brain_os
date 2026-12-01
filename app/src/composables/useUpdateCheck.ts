@@ -1,7 +1,7 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { UPSTREAM_SERVICES_ENABLED } from '../lib/brand';
-import { checkOwnUpdate, releasesPage } from '../lib/own-update';
+import { checkOwnUpdate, dueForDailyCheck, releasesPage } from '../lib/own-update';
 import { ref } from 'vue';
 import { checkForUpdate, downloadAndInstallUpdate } from '../lib/check-update';
 import { useToastsStore } from '../stores/toasts';
@@ -118,6 +118,33 @@ export async function runDirectUpdateInstall(version: string): Promise<void> {
   }
 
   await startDownloadAndInstall(cleanVer, isZh);
+}
+
+const OWN_CHECK_KEY = 'prodigy.update.last-check';
+
+/**
+ * The daily check, for people who turned on "check for updates
+ * automatically". It speaks only when there is a newer release, and then
+ * opens the release page: the user downloads and installs it themselves.
+ */
+export async function autoCheckOwnUpdate(): Promise<void> {
+  let last: string | null = null;
+  try {
+    last = localStorage.getItem(OWN_CHECK_KEY);
+  } catch {}
+  if (!dueForDailyCheck(last, Date.now())) return;
+  const own = await checkOwnUpdate(await getVersion());
+  // A check that got no answer (offline, rate limit) tries again next start.
+  if (own.kind === 'newer' || own.kind === 'current' || own.kind === 'none') {
+    try {
+      localStorage.setItem(OWN_CHECK_KEY, String(Date.now()));
+    } catch {}
+  }
+  if (own.kind === 'newer') {
+    const { t } = useI18n();
+    const page = own.url;
+    useToastsStore().success(t('settings.updateOwnNewer', { v: own.version }), 15000, () => void openUrl(page));
+  }
 }
 
 /**

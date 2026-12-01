@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { checkOwnUpdate, isNewer, releasesPage } from './own-update.ts';
+import { checkOwnUpdate, dueForDailyCheck, isNewer, releasesPage } from './own-update.ts';
 
 const reply = (status: number, body: unknown) => async () => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
+test('the automatic check asks at most once a day', () => {
+  const now = 1_800_000_000_000;
+  const hour = 3600 * 1000;
+  assert.equal(dueForDailyCheck(null, now), true);
+  assert.equal(dueForDailyCheck('', now), true);
+  assert.equal(dueForDailyCheck('not a time', now), true);
+  assert.equal(dueForDailyCheck(String(now - 23 * hour), now), false);
+  assert.equal(dueForDailyCheck(String(now - 24 * hour), now), true);
+  assert.equal(dueForDailyCheck(String(now + hour), now), true, 'a clock set back does not stop the check for good');
+});
 
 test('versions are compared as numbers, not as text', () => {
   assert.equal(isNewer('5.10.0', '5.4.6'), true);
