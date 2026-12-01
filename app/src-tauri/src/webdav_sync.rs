@@ -188,13 +188,28 @@ const SYNC_MANIFEST_REL: &str = ".solomd-sync/manifest.json";
 const SYNC_VERSIONS_REL: &str = ".solomd-sync/versions";
 const DEFAULT_MAX_VERSIONS: usize = 20;
 
-/// Built-in public OAuth Client IDs so users can authorize via browser
-/// without registering a developer account first, while still allowing custom Client ID overrides.
-const DEFAULT_BAIDU_OAUTH_CLIENT_ID: &str = "iYCeC9g08h5vuP9UqvPHKKSVrKFXGa1v";
-const DEFAULT_ALIPAN_OAUTH_CLIENT_ID: &str = "50929a2f00194127a7f3ce9d7b604e7f";
-const DEFAULT_ONEDRIVE_OAUTH_CLIENT_ID: &str = "d50ca740-c83f-4d1b-b616-12c519384f0c";
-const DEFAULT_DROPBOX_OAUTH_CLIENT_ID: &str = "n6f039234p498c0";
-const DEFAULT_GDRIVE_OAUTH_CLIENT_ID: &str = "202264815644.apps.googleusercontent.com";
+/// Built-in OAuth client ids: none.
+///
+/// The project this app was forked from shipped its author's own registered
+/// apps for Baidu, Alipan, OneDrive, Dropbox and Google Drive, so a user
+/// signing in would have authorised that author's app, not this one.
+/// Prodigy Brain has not registered apps of its own with those services, so
+/// a sign-in needs a Client ID the user creates. The constants stay (empty)
+/// so the code that falls back to them reads the same; `require_client_id`
+/// stops before an empty one is used.
+const DEFAULT_BAIDU_OAUTH_CLIENT_ID: &str = "";
+const DEFAULT_ALIPAN_OAUTH_CLIENT_ID: &str = "";
+const DEFAULT_ONEDRIVE_OAUTH_CLIENT_ID: &str = "";
+const DEFAULT_DROPBOX_OAUTH_CLIENT_ID: &str = "";
+const DEFAULT_GDRIVE_OAUTH_CLIENT_ID: &str = "";
+
+/// Refuse a cloud sign-in that has no Client ID, in words the user can act on.
+fn require_client_id(cid: &str) -> Result<(), String> {
+    if cid.trim().is_empty() {
+        return Err("Prodigy Brain has no app registered with this cloud service yet. Create your own Client ID in the service's developer console and enter it here. WebDAV, Git and folder sync need no Client ID.".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncFileManifestEntry {
@@ -1583,6 +1598,7 @@ pub fn cloud_api_build_quick_auth_url(
 ) -> Result<QuickAuthInfo, String> {
     let prov = provider.trim().to_ascii_lowercase();
     let custom_cid = client_id.unwrap_or_default().trim().to_string();
+    require_client_id(&custom_cid)?;
     match prov.as_str() {
         "baidu" => {
             let cid = if custom_cid.is_empty() {
@@ -3592,6 +3608,7 @@ pub async fn cloud_api_start_device_auth(
             _ => return Err("请先填写开放平台 AppKey / Client ID，或使用「一键浏览器免 Key 授权」".into()),
         }
     };
+    require_client_id(cid)?;
     let client = build_client()?;
     match prov.as_str() {
         "baidu" => {
@@ -3757,6 +3774,7 @@ pub async fn cloud_api_poll_device_auth(
             _ => custom_cid,
         }
     };
+    require_client_id(cid)?;
     match prov.as_str() {
         "baidu" => {
             let url = format!(
@@ -8479,7 +8497,7 @@ mod tests {
     }
 
     #[test]
-    fn keyless_quick_auth_urls_built_for_all_oauth_providers() {
+    fn quick_auth_urls_built_for_all_oauth_providers_with_the_users_own_client_id() {
         for (prov, expected_host) in [
             ("baidu", "openapi.baidu.com"),
             ("alipan", "openapi.alipan.com"),
@@ -8487,7 +8505,7 @@ mod tests {
             ("dropbox", "www.dropbox.com"),
             ("gdrive", "accounts.google.com"),
         ] {
-            let info = cloud_api_build_quick_auth_url(prov.to_string(), None).unwrap();
+            let info = cloud_api_build_quick_auth_url(prov.to_string(), Some("users-own-client-id".to_string())).unwrap();
             assert!(
                 info.auth_url.contains(expected_host),
                 "provider {prov} url: {}",
@@ -8653,5 +8671,30 @@ mod tests {
 </D:multistatus>"#;
         let nc = parse_propfind_xml(nextcloud_xml);
         assert_eq!(nc, vec![("/remote.php/dav/files/u/SoloMD/a.md".into(), false)]);
+    }
+}
+
+#[cfg(test)]
+mod no_builtin_client_ids {
+    use super::*;
+
+    #[test]
+    fn no_cloud_sign_in_goes_through_someone_elses_app() {
+        for cid in [
+            DEFAULT_BAIDU_OAUTH_CLIENT_ID,
+            DEFAULT_ALIPAN_OAUTH_CLIENT_ID,
+            DEFAULT_ONEDRIVE_OAUTH_CLIENT_ID,
+            DEFAULT_DROPBOX_OAUTH_CLIENT_ID,
+            DEFAULT_GDRIVE_OAUTH_CLIENT_ID,
+        ] {
+            assert!(cid.is_empty(), "a built-in client id is back: {cid}");
+        }
+        for provider in ["baidu", "alipan", "onedrive", "dropbox", "gdrive"] {
+            let err = cloud_api_build_quick_auth_url(provider.into(), None).unwrap_err();
+            assert!(err.contains("Client ID"), "{provider}: {err}");
+        }
+        // With the user's own Client ID it still works.
+        let ok = cloud_api_build_quick_auth_url("dropbox".into(), Some("my-own-id".into())).unwrap();
+        assert!(ok.auth_url.contains("client_id=my-own-id"), "{}", ok.auth_url);
     }
 }

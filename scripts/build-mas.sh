@@ -17,7 +17,7 @@
 #         CFBundleVersion            = MAS_BUILD_NUMBER  (default 1.0.1)
 #
 # Required env (export in shell or put in .env.local):
-#   MAS_SIGNING_IDENTITY      e.g. "Apple Distribution: xiangdong li (6NQM3XP5RF)"
+#   MAS_SIGNING_IDENTITY      e.g. "Apple Distribution: Your Name (TEAMID1234)"
 #   MAS_INSTALLER_IDENTITY    e.g. "3rd Party Mac Developer Installer: ..."
 #   MAS_PROVISIONING_PROFILE  path to the downloaded .provisionprofile
 #
@@ -198,4 +198,4 @@ echo "    Inspect:  pkgutil --payload-files \"$PKG\""
 echo "    Upload:   xcrun altool --upload-app -f \"$PKG\" -t osx \\"
 echo "                  -u \"\$APPLE_ID\" -p \"\$APPLE_PASSWORD\""
 echo ""
-echo "Next: run ./scripts/submit-mas.sh \"$PKG\" — uploads to App Store Connect."
+echo "Next: upload $PKG to App Store Connect with your own account (Transporter or altool)."

@@ -87,27 +87,21 @@ checkout where `pnpm install` has been run in `app/`.
 
 ## Install
 
-### One-line installer (macOS / Linux)
+### With the app
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/zhitongblog/solomd/main/scripts/install-mcp.sh | bash
-```
-
-This downloads the right binary for your platform from the latest GitHub
-release and drops it into `/usr/local/bin/solomd-mcp` (falling back to
-`~/.local/bin/solomd-mcp` if the system path is not writable).
+The Windows app ships the server and can add it to Claude Desktop, Claude Code, Cursor and other AI apps from its settings, where it is listed as `prodigy-brain`.
 
 ### Cargo
 
 ```bash
-cargo install --git https://github.com/zhitongblog/solomd solomd-mcp
+cargo install --git https://github.com/samiulazm/2nd_brain_os solomd-mcp
 ```
 
 ### Manual
 
-Grab the right archive from
-[github.com/zhitongblog/solomd/releases](https://github.com/zhitongblog/solomd/releases),
-extract `solomd-mcp`, and put it on your `PATH`.
+Releases are at
+[github.com/samiulazm/2nd_brain_os/releases](https://github.com/samiulazm/2nd_brain_os/releases).
+So far they carry the Windows app only, which includes the server.
 
 ## Wire it up
 

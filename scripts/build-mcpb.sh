@@ -8,7 +8,7 @@
 # Produces dist/solomd-mcp-<ver>.mcpb (upload to the GitHub release; it is what
 # server.json registers in the official MCP Registry) and
 # dist/solomd-mcp-<ver>-smithery.mcpb (publish with
-# `npx @smithery/cli mcp publish <file> -n lixd220/solomd`).
+# `npx @smithery/cli mcp publish <file> -n <your-account>/<server-name>`).
 #
 # Contents:
 #   server/solomd-mcp        macOS universal, built here from mcp-server/,
@@ -31,7 +31,7 @@ cd "$(dirname "$0")/.."
 
 VER="${1:?usage: $0 <X.Y.Z>}"
 TAG="v$VER"
-REPO=zhitongblog/solomd
+REPO=samiulazm/2nd_brain_os
 OUT="$PWD/dist"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -128,4 +128,4 @@ cp -R "$WORK/b/server" "$WORK/b/icon.png" "$WORK/s/"
 echo "==> $BUNDLE ($(wc -c < "$BUNDLE" | tr -d ' ') bytes, sha256 $(shasum -a 256 "$BUNDLE" | cut -d' ' -f1))"
 echo "==> $SMITHERY"
 echo "Next: upload the .mcpb to $TAG, then update server.json (version, identifier, fileSha256) and"
-echo "      mcp-publisher publish; and npx @smithery/cli mcp publish $SMITHERY -n lixd220/solomd"
+echo "      mcp-publisher publish; and npx @smithery/cli mcp publish $SMITHERY -n <your-account>/<server-name>"

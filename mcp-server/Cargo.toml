@@ -1,12 +1,12 @@
 [package]
 name = "solomd-mcp"
-version = "5.4.6"
+version = "0.9.0"
 edition = "2021"
 description = "Model Context Protocol server for SoloMD vaults — exposes a Markdown notes folder to Claude Code, Codex CLI, Cursor, Cline, Continue, Zed, and any other MCP client"
 license = "MIT"
-repository = "https://github.com/zhitongblog/solomd"
+repository = "https://github.com/samiulazm/2nd_brain_os"
 homepage = "https://solomd.app"
-documentation = "https://github.com/zhitongblog/solomd/blob/main/docs/agents.md"
+documentation = "https://github.com/samiulazm/2nd_brain_os/blob/main/docs/agents.md"
 readme = "README.md"
 keywords = ["mcp", "markdown", "agent", "note-taking", "knowledge-base"]
 categories = ["command-line-utilities", "text-processing"]

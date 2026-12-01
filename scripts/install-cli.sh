@@ -4,11 +4,11 @@
 # /usr/local/bin isn't writable).
 #
 # Run via:
-#   curl -fsSL https://raw.githubusercontent.com/zhitongblog/solomd/main/scripts/install-cli.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/samiulazm/2nd_brain_os/main/scripts/install-cli.sh | bash
 
 set -e
 
-URL="https://raw.githubusercontent.com/zhitongblog/solomd/main/scripts/solomd"
+URL="https://raw.githubusercontent.com/samiulazm/2nd_brain_os/main/scripts/solomd"
 TARGETS=("/usr/local/bin/solomd" "$HOME/.local/bin/solomd")
 
 for target in "${TARGETS[@]}"; do

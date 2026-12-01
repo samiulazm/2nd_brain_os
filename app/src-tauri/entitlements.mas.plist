@@ -12,14 +12,16 @@
 	     90886 ("missing an application identifier but has [it] in the
 	     provisioning profile"). Non-fatal for App Store sales but blocks
 	     TestFlight distribution. Match what the profile declares:
-	       TeamID = 6NQM3XP5RF, BundleID = app.solomd -->
+	       TeamID = YOUR_TEAM_ID, BundleID = your bundle id. Set both before a
+	     Mac App Store build: the values that were here belonged to the
+	     author of the project this was forked from. -->
 	<key>com.apple.application-identifier</key>
-	<string>6NQM3XP5RF.app.solomd</string>
+	<string>YOUR_TEAM_ID.app.prodigybrain</string>
 	<key>com.apple.developer.team-identifier</key>
-	<string>6NQM3XP5RF</string>
+	<string>YOUR_TEAM_ID</string>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>6NQM3XP5RF.*</string>
+		<string>YOUR_TEAM_ID.*</string>
 	</array>
 
 	<!-- WKWebView runs Vue 3 / Vite-bundled JS via JavaScriptCore JIT.

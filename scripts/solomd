@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # solomd - CLI for SoloMD Markdown Editor
-# https://github.com/zhitongblog/solomd
+# https://github.com/samiulazm/2nd_brain_os
 #
 # Usage:
 #   solomd open <title|path>     Open a markdown file in SoloMD
@@ -28,7 +28,7 @@ set -e
 # Bumped with the app (see scripts/release.sh). A copy run from a source
 # checkout reads the live version from tauri.conf.json instead, so the two
 # can't drift there.
-SOLOMD_VERSION="5.4.6"
+SOLOMD_VERSION="0.9.0"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 solomd_version() {
@@ -127,7 +127,7 @@ resolve_path() {
 # ---- Commands ------------------------------------------------------------
 cmd_help() {
     printf "${GREEN}solomd${NC} — CLI for SoloMD Markdown Editor\n"
-    printf "         %s\n\n" "https://github.com/zhitongblog/solomd"
+    printf "         %s\n\n" "https://github.com/samiulazm/2nd_brain_os"
     printf "${BLUE}USAGE${NC}\n"
     printf "  solomd <command> [args]\n\n"
     printf "${BLUE}COMMANDS${NC}\n"
@@ -343,7 +343,7 @@ cmd_export() {
         printf "${YELLOW}solomd export needs a SoloMD source checkout.${NC}\n" >&2
         printf "  It runs app/scripts/solomd-export.mjs with Node.js and the app's node_modules,\n" >&2
         printf "  which the installed app and install-cli.sh don't include. Either:\n" >&2
-        printf "    git clone https://github.com/zhitongblog/solomd && cd solomd/app && pnpm install\n" >&2
+        printf "    git clone https://github.com/samiulazm/2nd_brain_os && cd 2nd_brain_os/app && pnpm install\n" >&2
         printf "    then run solomd/scripts/solomd export …\n" >&2
         printf "  or point this CLI at an existing checkout:\n" >&2
         printf "    export SOLOMD_EXPORT_SCRIPT=/path/to/solomd/app/scripts/solomd-export.mjs\n" >&2
@@ -409,8 +409,8 @@ cmd_mcp_config() {
     wants_help "$@" && { usage_mcp_config; exit 0; }
     local mcp_bin
     if ! mcp_bin="$(detect_mcp_bin)"; then
-        printf "${YELLOW}solomd-mcp not found.${NC} Install SoloMD or run install-mcp.sh.\n" >&2
-        printf "${DIM}https://github.com/zhitongblog/solomd/blob/main/scripts/install-mcp.sh${NC}\n" >&2
+        printf "${YELLOW}solomd-mcp not found.${NC} Install Prodigy Brain, or build it: bash scripts/build-mcp-sidecar.sh.\n" >&2
+        printf "${DIM}https://github.com/samiulazm/2nd_brain_os${NC}\n" >&2
         exit 1
     fi
     local workspace="${SOLOMD_NOTES:-$HOME/Documents/SoloMD}"
@@ -744,7 +744,7 @@ cmd_agent() {
     if ! mcp_bin="$(detect_mcp_bin)"; then
         printf "${YELLOW}solomd-mcp not found.${NC}\n" >&2
         printf "  SoloMD bundles solomd-mcp inside the app (Mac/Linux). Make sure SoloMD is installed,\n" >&2
-        printf "  or run scripts/install-mcp.sh from this repo to drop it on PATH.\n" >&2
+        printf "  or build it with scripts/build-mcp-sidecar.sh and put it on PATH.\n" >&2
         exit 1
     fi
     local workspace="${SOLOMD_NOTES:-$HOME/Documents/SoloMD}"

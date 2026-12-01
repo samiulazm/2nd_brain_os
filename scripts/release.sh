@@ -63,7 +63,7 @@ git add app/src-tauri/tauri.conf.json app/package.json app/src-tauri/Cargo.toml 
   mcp-server/Cargo.toml mcp-server/Cargo.lock mcp-server/mcpb/manifest.json scripts/solomd
 git commit -m "chore: bump version to $VERSION
 
-Co-Authored-By: Antigravity <lixd220@gmail.com>"
+"
 git tag "v$VERSION"
 
 echo ""
@@ -73,9 +73,6 @@ git push origin main
 git push origin "v$VERSION"
 
 echo ""
-echo "==> Done! Watch the build at:"
-echo "    https://github.com/zhitongblog/solomd/actions"
-echo ""
-echo "After all 3 platforms finish (~15-20 min), open:"
-echo "    https://github.com/zhitongblog/solomd/releases"
-echo "and click 'Edit' → 'Publish release' on the draft."
+echo "==> Done. This repository has no build workflow: build the installer"
+echo "    on Windows (see README.md) and attach it to the release with"
+echo "    gh release create v$VERSION <installer> --prerelease"

@@ -237,9 +237,10 @@ test('#618, #601, #181: Baidu sync retry/cleanup, glibc 2.28 packaging, and AUR 
   assert.ok(webdavRs.includes('baidu_delete_remote_file(client, token, &stale_full).await;'), 'baidu_push_folder must remove renamed/deleted remote files');
 
   // Prodigy Brain: the original author's packaging/ folder (the glibc 2.28
-  // image and the AUR PKGBUILD) was removed with the rebrand. The build
-  // scripts are still in the repository.
+  // image and the AUR PKGBUILD) was removed with the rebrand, and so was the
+  // script that published to the original author's AUR package. The Linux
+  // build script is still in the repository.
   assert.ok(fs.existsSync(path.join(REPO_ROOT, 'scripts/build-linux-glibc228.sh')));
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'scripts/update-aur.sh')));
+  assert.ok(!fs.existsSync(path.join(REPO_ROOT, 'scripts/update-aur.sh')), 'publishing to the original AUR package is gone');
   assert.ok(fs.existsSync(path.join(APP_ROOT, 'src/components/WikiLinkHoverPreview.vue')));
 });

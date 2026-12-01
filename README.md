@@ -4,7 +4,7 @@ An agentic second brain for your own Markdown notes. It reads the notes you alre
 
 It is a desktop app. Your notes stay plain Markdown files in a folder on your computer. There is no account and no server of ours. A model is only called with your own key (or a local model), and the app keeps a record of everything it sent.
 
-> **Status: in development.** It builds and runs on Windows and is tested there. It is not packaged for download yet. Everything described below is built and has passed a live check in the running app; the list at the end says what has not been checked.
+> **Status: early preview, version 0.9.0.** A Windows installer is on the [releases page](https://github.com/samiulazm/2nd_brain_os/releases). It is not signed yet, so Windows warns before running it. It runs on Windows and is tested there. Everything described below is built and has passed a live check in the running app; the list at the end says what has not been checked.
 
 ## What it does
 
@@ -39,6 +39,8 @@ These are rules in code, each with a test.
 - **Nothing blames you.** An item is "past its date", never "overdue".
 
 The page **What the agents did** shows where text went, what was kept private, and every run with what it sent, what it wrote and an Undo.
+
+**Every way anything can leave your computer, and what it costs on your key, is listed in [docs/what-leaves-your-computer.md](docs/what-leaves-your-computer.md).** In short: your notes go only to the model you chose, and only if you turn the agents on; with a local model nothing leaves at all.
 
 ## Build and run
 
@@ -79,6 +81,7 @@ cd evals && npm test
 | `evals/` | Labelled notes and the eval suite. |
 | `docs/agents.md` | How recipes (the agents) are written, their tools and their limits. |
 | `docs/getting-started.md` | The first ten minutes, for someone trying the app. |
+| `docs/what-leaves-your-computer.md` | Every network connection the app can make, what it sends, and the measured model costs. |
 
 ## Not checked yet
 

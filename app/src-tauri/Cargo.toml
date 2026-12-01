@@ -1,6 +1,6 @@
 [package]
 name = "solomd"
-version = "5.4.6"
+version = "0.9.0"
 description = "Prodigy Brain — a local-first agentic second brain"
 authors = ["zhitong"]
 edition = "2021"

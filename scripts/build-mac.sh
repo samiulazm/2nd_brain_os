@@ -14,7 +14,7 @@
 # Run from repo root: ./scripts/build-mac.sh
 #
 # Required environment variables (export them or put in .env.local):
-#   APPLE_SIGNING_IDENTITY  e.g. "Developer ID Application: xiangdong li (6NQM3XP5RF)"
+#   APPLE_SIGNING_IDENTITY  e.g. "Developer ID Application: Your Name (TEAMID1234)"
 #
 # Notarization credentials — an App Store Connect API key is preferred and
 # used automatically when present; see scripts/lib/asc-auth.sh:

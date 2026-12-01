@@ -1,10 +1,9 @@
 //! In-App Purchase (Tip Jar + Supporter Badge) bridge for macOS (MAS), iOS,
 //! and Android (Google Play).
 //!
-//! Three one-time tip tiers:
-//!   - `app.solomd.tip.coffee`  (Tier 1 — Coffee / 请喝杯咖啡)
-//!   - `app.solomd.tip.meal`    (Tier 2 — Meal   / 请吃顿便饭)
-//!   - `app.solomd.tip.feast`   (Tier 3 — Feast  / 超级支持)
+//! Prodigy Brain sells nothing through an app store. The three tip tiers
+//! of the project this was forked from were that author's own store
+//! listings, so the list is empty and a purchase is refused.
 //!
 //! Purchasing any tier permanently unlocks the user's Supporter Badge
 //! (`✨ Supporter / 支持者`) and upgrades its icon to the highest tier
@@ -16,11 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 #[allow(dead_code)]
-pub const TIP_PRODUCT_IDS: &[&str] = &[
-    "app.solomd.tip.coffee",
-    "app.solomd.tip.meal",
-    "app.solomd.tip.feast",
-];
+pub const TIP_PRODUCT_IDS: &[&str] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -778,6 +773,10 @@ pub async fn iap_purchase(
     app: AppHandle,
     product_id: String,
 ) -> Result<IapPurchaseResult, String> {
+    if !TIP_PRODUCT_IDS.contains(&product_id.as_str()) {
+        let _ = app;
+        return Err("Nothing is sold through an app store in this build.".to_string());
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         return apple::purchase(&app, product_id).await;
