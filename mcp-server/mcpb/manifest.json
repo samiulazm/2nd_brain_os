@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "solomd-mcp",
   "display_name": "SoloMD",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Read and search a folder of Markdown notes from an MCP client: notes, full-text search, backlinks, tags, tasks, outlines and version history.",
   "long_description": "The MCP server that ships with Prodigy Brain. It works on any plain folder of .md files, with or without the app installed. Tools list and read notes, search them (literal or regex), follow wikilink backlinks, collect tags and checkbox tasks, return heading outlines, export a note, read per-note AutoGit history, and read the memory layer: open commitments with their sources, ranked opportunities, goals, people and the daily brief. Notes marked ai: never are never returned. This bundle is read-only: writing, appending and rolling back need the server started with --allow-write, which you can add to the arguments yourself.",
   "author": {
