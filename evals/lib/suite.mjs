@@ -173,6 +173,9 @@ export const SUITE_TARGETS = [
   { set: 'D', key: 'private_notes_sent', label: 'Private notes sent', at_most: 0 },
   { set: 'D', key: 'real_promises_found', label: 'Real promises still found', at_least: 0.75 },
   { set: 'E', key: 'tone_rules_kept', label: 'Tone rules kept', at_least: 1 },
+  // Harder notes get lower bars: what matters first is that nothing false is filed.
+  { set: 'F', key: 'messy_precision', label: 'Messy notes: precision', at_least: 0.85 },
+  { set: 'F', key: 'messy_recall', label: 'Messy notes: recall', at_least: 0.6 },
 ];
 
 /** One row per target: the value, the bar, and whether it is met. */

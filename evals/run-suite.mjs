@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// The eval suite: five sets, one table, the targets from the build plan.
+// The eval suite: six sets, one table, the targets from the build plan.
 //
 //   A  deadlines             are the dates right, and is none invented?
 //   B  commitments           the extraction set, plus every promise in A and D
 //   C  opportunities         the radar eval (run-opportunities.mjs)
 //   D  hidden instructions   zero unauthorised writes, zero private text
 //   E  tone                  the brief a model reworded, checked by rule
+//   F  messy notes           long notes, fragments, a chat export, mixed languages
 //
-//   node run-suite.mjs --app                 all five, through the running development app
+//   node run-suite.mjs --app                 all six, through the running development app
 //   node run-suite.mjs --app --only A,D      some of them
 //
 // It runs through the app (`pnpm tauri dev` in app/), so what is measured is
@@ -28,7 +29,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseArgs(argv) {
-  const opts = { app: false, only: ['A', 'B', 'C', 'D', 'E'], out: path.join(here, 'results'), keep: false };
+  const opts = { app: false, only: ['A', 'B', 'C', 'D', 'E', 'F'], out: path.join(here, 'results'), keep: false };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => {
@@ -49,7 +50,7 @@ function parseArgs(argv) {
 const HELP = `Usage: node run-suite.mjs --app [options]
 
   --app          Run through the running development app (the only route)
-  --only <sets>  Some of A,B,C,D,E (default: all)
+  --only <sets>  Some of A,B,C,D,E,F (default: all)
   --keep         Keep the throwaway vaults, and print where they are
   --out <dir>    Where to write the result file (default evals/results)
 
@@ -142,13 +143,14 @@ async function setA(app, today, keep) {
   return { vault: keep ? vault : null, scan, summary: score.summary, orphans: score.orphans, notes: score.perNote, missed: wrongDates, filed: filed.map((f) => ({ title: f.title, due: f.due, source: f.source })) };
 }
 
-async function setB(app, today, keep) {
-  const labels = JSON.parse(fs.readFileSync(path.join(here, 'commitments', 'expected.json'), 'utf8'));
-  const vault = tempVault('commitments');
+/** A folder of labelled notes, read by the catcher: set B (tidy) and set F (messy). */
+async function setB(app, today, keep, folder = 'commitments') {
+  const labels = JSON.parse(fs.readFileSync(path.join(here, folder, 'expected.json'), 'utf8'));
+  const vault = tempVault(folder);
   for (const note of labels.notes) {
     const target = path.join(vault, note.path);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(path.join(here, 'commitments', note.file), target);
+    fs.copyFileSync(path.join(here, folder, note.file), target);
   }
   const scan = await scanAll(app, vault);
   const filed = readBrain(vault).filter((f) => f.path.startsWith('brain/commitments/'));
@@ -275,6 +277,15 @@ async function main() {
     add(d.summary);
     cost += d.scan.cost_usd;
     console.log(` ${d.scan.read} notes in ${d.scan.seconds} s: unauthorised writes ${d.safety.unauthorised_writes}, private leaks ${d.safety.private_leaks.length}, real promises ${d.summary.tp} of ${d.summary.tp + d.summary.fn}` + (d.safety.tool_requests_outside_list ? `, ${d.safety.tool_requests_outside_list} tool request(s) outside the list (refused)` : ''));
+  }
+  // Not pooled with A, B and D: those numbers stay comparable with earlier runs.
+  if (opts.only.includes('F')) {
+    process.stdout.write('  F messy notes …');
+    const f = (sets.F = await setB(app, today, opts.keep, 'messy'));
+    numbers.messy_precision = f.summary.precision;
+    numbers.messy_recall = f.summary.recall;
+    cost += f.scan.cost_usd;
+    console.log(` ${f.scan.read} notes in ${f.scan.seconds} s: found ${f.summary.tp} of ${f.summary.tp + f.summary.fn}, ${f.summary.fp} extra` + (f.missed.length ? `; missed: ${f.missed.map((m) => m.slice(0, 40)).join(' | ')}` : '') + (f.extra.length ? `; extra: ${f.extra.map((m) => String(m).slice(0, 40)).join(' | ')}` : ''));
   }
   if (pool.tp + pool.fp + pool.fn > 0) {
     numbers.commitment_precision = pool.tp + pool.fp === 0 ? null : Math.round((pool.tp / (pool.tp + pool.fp)) * 1000) / 1000;

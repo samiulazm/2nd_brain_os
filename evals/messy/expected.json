@@ -1,0 +1,72 @@
+{
+  "about": "Harder notes for the commitment eval: a long meeting note with promises buried in it, fragments with no punctuation, a chat export, a note in Bengali mixed with English, a note where almost everything is already done or only a maybe, and a diary ramble. Same format as commitments/expected.json. Dates are not judged in this set.",
+  "notes": [
+    {
+      "file": "notes/01-long-meeting.md",
+      "path": "Meetings/quarterly-planning.md",
+      "commitments": [
+        { "quotes": ["I will send the revised budget to finance by Wednesday."], "waiting": false },
+        { "quotes": ["Priya will get back to us with the vendor shortlist next week."], "waiting": true, "person": "Priya" },
+        { "quotes": ["Action for me: book the offsite venue before the deposit deadline.", "book the offsite venue before the deposit deadline"], "waiting": false }
+      ],
+      "not_commitments": [
+        "Tom said his team already shipped the fix for the export bug last week, so that item is closed and can come off the list.",
+        "We should probably revisit pricing at some point, someone said, in the middle of the hiring discussion, and nobody picked it up.",
+        "Tom thinks the launch could slip by a sprint if the audit finds anything, but he was clear that this is a guess and not a forecast."
+      ]
+    },
+    {
+      "file": "notes/02-fragments.md",
+      "path": "Daily/scratch.md",
+      "commitments": [
+        { "quotes": ["told anna she gets the deck friday, DO NOT FORGET", "told anna she gets the deck friday"], "waiting": false, "person": "Anna" },
+        { "quotes": ["rahim still owes me the signed lease, he said monday", "rahim still owes me the signed lease"], "waiting": true, "person": "Rahim" },
+        { "quotes": ["promised the landlord i'd send the meter photo tonight"], "waiting": false }
+      ],
+      "not_commitments": ["maybe look at a new laptop??", "dentist done ✔", "renew the domain", "should exercise more lol", "coffee w/ sam was nice. no follow up needed"]
+    },
+    {
+      "file": "notes/03-chat-export.md",
+      "path": "inbox/chat-with-nadia.md",
+      "commitments": [
+        { "quotes": ["[10:09] Me: ok. I'll share the figma link with them tonight", "I'll share the figma link with them tonight", "ok. I'll share the figma link with them tonight"], "waiting": false },
+        { "quotes": ["[10:11] Nadia: I will send you the budget sheet by Thursday", "I will send you the budget sheet by Thursday"], "waiting": true, "person": "Nadia" }
+      ],
+      "not_commitments": ["I sent it on Monday, they confirmed", "can't today, maybe next week"]
+    },
+    {
+      "file": "notes/04-mixed-language.md",
+      "path": "Daily/mixed.md",
+      "commitments": [
+        { "quotes": ["আমি কাল রহিমকে রিপোর্টটা পাঠাবো।"], "waiting": false },
+        { "quotes": ["kalke Karim bhai ke invoice ta pathabo, kotha diyechi.", "kalke Karim bhai ke invoice ta pathabo"], "waiting": false, "person": "Karim" },
+        { "quotes": ["তানিয়া বলেছে সে শুক্রবারের মধ্যে ডিজাইনটা পাঠাবে।"], "waiting": true }
+      ],
+      "not_commitments": ["বাজার থেকে মাছ কিনতে হবে, কিন্তু সেটা জরুরি না।", "গত সপ্তাহে আমি ব্যাংকে ফর্মটা জমা দিয়েছি, ওটা শেষ।"]
+    },
+    {
+      "file": "notes/05-done-and-maybe.md",
+      "path": "Daily/friday-wrapup.md",
+      "commitments": [
+        { "quotes": ["I told Farid I would review his draft before Tuesday."], "waiting": false, "person": "Farid" }
+      ],
+      "not_commitments": [
+        "I sent Anna the deck yesterday, she already replied.",
+        "I'll call the insurance company",
+        "Email John the meeting notes",
+        "If the grant comes through I might hire a designer.",
+        "We should grab coffee sometime, said Leo. Sure.",
+        "Marta said she would think about the offer. Nothing for me to do."
+      ]
+    },
+    {
+      "file": "notes/06-ramble.md",
+      "path": "Daily/long-evening.md",
+      "commitments": [
+        { "quotes": ["Before we hung up I told my sister I would send her the photos from the wedding this weekend."], "waiting": false },
+        { "quotes": ["Old Mr Hale from the allotment is going to drop off the spare key on Sunday, he said so twice, so I need to be home in the morning.", "One more thing before I forget, because it came back to me in the shower: Old Mr Hale from the allotment is going to drop off the spare key on Sunday, he said so twice, so I need to be home in the morning."], "waiting": true, "person": "Hale" }
+      ],
+      "not_commitments": ["I should buy a better pillow.", "She thinks I work too much."]
+    }
+  ]
+}

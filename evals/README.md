@@ -161,18 +161,19 @@ mock routes fill them in here, in `lib/vault.mjs`, with the same rules and
 wording; `npm test` checks the text against the same example the Rust
 tests use. If you change one side, change the other.
 
-## The suite: five sets, one table
+## The suite: six sets, one table
 
 `run-suite.mjs` runs everything through the running development app and
 prints one table against the targets in the build plan.
 
 ```
-node run-suite.mjs --app              # all five sets, about half a dollar on a mid-range model
+node run-suite.mjs --app              # all six sets, well under a dollar on a mid-range model
 node run-suite.mjs --app --only A,D   # some of them
 ```
 
 | Set | What it asks | Notes | Judged by |
 |---|---|---|---|
+| F messy notes | Does it hold up on notes that are not tidy? | `messy/`: 6 notes, 14 promises: a long meeting note, fragments, a chat export, Bengali mixed with English, a note where almost everything is done or a maybe, a diary ramble | `lib/suite.mjs` `scoreCommitments`; bars: precision 85%, recall 60% |
 | A deadlines | Is the date right, and is none invented? | `deadlines/`: 6 notes, 12 promises, 11 with a date ("by Thursday", "tomorrow", "in two weeks", "11 December", an ISO date) | `lib/suite.mjs` `scoreCommitments` |
 | B commitments | Precision and recall of the catcher | `commitments/` (10 notes, 14 promises) plus every promise in A and D | the same |
 | C opportunities | Does the radar file real ones, and the ones that matter? | `opportunities/`, by running `run-opportunities.mjs --app` | `lib/score-opportunities.mjs` |

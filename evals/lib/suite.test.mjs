@@ -161,3 +161,27 @@ test('every target has a verdict, and a missing number is not a pass', () => {
   assert.equal(by.tone_rules_kept, false);
   assert.equal(by.commitment_recall, null, 'not measured');
 });
+
+test('the messy set is well formed: every quote is in its note, word for word', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'messy');
+  const labels = JSON.parse(fs.readFileSync(path.join(dir, 'expected.json'), 'utf8'));
+  let commitments = 0;
+  for (const note of labels.notes) {
+    const text = fs.readFileSync(path.join(dir, note.file), 'utf8').replace(/\r\n/g, '\n');
+    for (const c of note.commitments) {
+      commitments += 1;
+      for (const q of c.quotes) assert.ok(text.includes(q), `${note.file}: quote not in the note: ${q}`);
+    }
+    for (const n of note.not_commitments) assert.ok(text.includes(n), `${note.file}: distractor not in the note: ${n}`);
+  }
+  assert.equal(labels.notes.length, 6);
+  assert.equal(commitments, 14);
+  // A perfect read of the set scores as one.
+  const perfect = labels.notes.flatMap((note) => note.commitments.map((c) => ({ source: note.path, source_quote: c.quotes[0], waiting: c.waiting, person: c.person })));
+  const s = scoreCommitments(perfect, labels);
+  assert.equal(s.summary.precision, 1);
+  assert.equal(s.summary.recall, 1);
+});

@@ -50,7 +50,9 @@ pnpm tauri dev                          # run in development
 pnpm tauri build --no-bundle            # a standalone program
 ```
 
-Then open a folder of Markdown notes, add a model key under Settings (or choose a local model through Ollama), and press **Turn it on** on Home.
+Then open a folder of Markdown notes, add a model key under Settings (or choose a local model through Ollama), and press **Turn it on** on Home. The first ten minutes are described in [docs/getting-started.md](docs/getting-started.md).
+
+To make a Windows installer: `pnpm tauri build --bundles nsis`. It is written to `app/src-tauri/target/release/bundle/nsis/`. The installer is not signed, so Windows shows a warning before running it.
 
 Tests:
 
@@ -74,6 +76,7 @@ cd evals && npm test
 | `web-clipper/` | Browser extension that saves a page or a selection to the inbox. |
 | `evals/` | Labelled notes and the eval suite. |
 | `docs/agents.md` | How recipes (the agents) are written, their tools and their limits. |
+| `docs/getting-started.md` | The first ten minutes, for someone trying the app. |
 
 ## Not checked yet
 
