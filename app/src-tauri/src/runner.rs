@@ -141,6 +141,8 @@ mod on_change;
 // fenced as data, the notes that were sent written down, run limits.
 #[path = "outbound.rs"]
 mod outbound;
+#[path = "calendar.rs"]
+mod calendar;
 #[path = "on_change_runner.rs"]
 mod on_change_runner;
 // Prodigy Brain — background presence: settings and quiet hours, then the
@@ -953,6 +955,13 @@ pub fn run_with(initial_file: Option<String>) {
             brain_tools::brain_weekly_review,
             brain_tools::brain_goal_questions,
             brain_tools::brain_goal_answer,
+            brain_tools::brain_follow_ups,
+            brain_tools::brain_follow_up_mark,
+            brain_tools::brain_people,
+            brain_tools::brain_person_brief,
+            calendar::calendar_status,
+            calendar::calendar_set_feed,
+            calendar::calendar_remove,
             trust::trust_report,
             presence_tray::presence_get,
             presence_tray::presence_set,

@@ -317,12 +317,12 @@ fn export_note_is_hidden_without_node() {
     };
     // An empty PATH means no `node`, whatever else is on disk.
     let hidden = list(Some(""));
-    // 15 note tools without export, plus the 10 Prodigy Brain memory tools.
-    assert_eq!(hidden.len(), 15 + 10, "got: {hidden:?}");
+    // 15 note tools without export, plus the 12 Prodigy Brain memory tools.
+    assert_eq!(hidden.len(), 15 + 12, "got: {hidden:?}");
     assert!(!hidden.iter().any(|n| n == "export_note"));
     if export_available() {
         let shown = list(None);
-        assert_eq!(shown.len(), 16 + 10, "got: {shown:?}");
+        assert_eq!(shown.len(), 16 + 12, "got: {shown:?}");
         assert!(shown.iter().any(|n| n == "export_note"));
     }
 }

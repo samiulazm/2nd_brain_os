@@ -98,6 +98,20 @@ pub fn descriptor(name: &str) -> Option<(&'static str, Value)> {
                 }
             }),
         ),
+        "list_people" => (
+            "List the people on record: everyone with a person note or named in an open commitment. Each has how many things the user owes them, how many they owe the user, and how many of the user's are past their date. Those with something past its date come first.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        "get_person_brief" => (
+            "Everything on record about one person, assembled from the memory notes: what the user owes them, what they owe the user, what was closed in the last 30 days, and the notes that mention them most recently. `markdown` holds the whole brief as a note. Use it before the user writes to or meets someone. If nothing is on record, the error lists the people there is something about.",
+            json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "The person's name, as written in the notes or as a [[wikilink]]." }
+                }
+            }),
+        ),
         "get_daily_brief" => (
             "Today's brief as the app assembled it from the memory notes: up to six items (one thing not to miss, a promise the user made, an opportunity closing soon, someone to follow up with, one action for the main goal, one thing that is safe to let go). Each item has the reason it surfaced, a smallest next step and its source; `markdown` holds the whole brief as a note. The facts are already gathered, ranked and checked, so use this instead of building a brief from the list tools.",
             json!({ "type": "object", "properties": {} }),
@@ -228,6 +242,8 @@ pub fn dispatch(workspace: &Path, tool: &str, args: &Value) -> Option<Result<Val
         "build_context_pack" => build_context_pack(workspace, args),
         "list_review_queue" => list_review_queue(workspace, args),
         "get_daily_brief" => get_daily_brief(workspace),
+        "list_people" => list_people(workspace),
+        "get_person_brief" => get_person_brief(workspace, args),
         "create_capture" => create_capture(workspace, args),
         "create_commitment" => {
             remember_refusal(workspace, tool, args, create_commitment(workspace, args))
@@ -297,8 +313,33 @@ fn build_context_pack(workspace: &Path, args: &Value) -> Result<Value, String> {
     )
 }
 
+/// Today's brief, with today's and tomorrow's calendar when the user has
+/// connected one. The calendar is the copy the app holds in memory; this
+/// never goes out to fetch it.
+fn brief_today(workspace: &Path) -> brain_core::brief::Brief {
+    let today = memory::today_days();
+    let mut brief = brain_core::brief::daily_brief(workspace, today);
+    brain_core::brief::add_calendar(&mut brief, &super::calendar::events_for_brief(today), today);
+    brief
+}
+
+fn list_people(workspace: &Path) -> Result<Value, String> {
+    let people = brain_core::people::people(workspace, memory::today_days());
+    Ok(json!({ "count": people.len(), "people": people }))
+}
+
+fn get_person_brief(workspace: &Path, args: &Value) -> Result<Value, String> {
+    use brain_core::people;
+    let name = text(args, "name").ok_or("name: required")?;
+    let brief = people::person_brief(workspace, memory::today_days(), name)?;
+    let markdown = people::person_brief_markdown(&brief);
+    let mut out = serde_json::to_value(&brief).map_err(|e| e.to_string())?;
+    out["markdown"] = markdown.into();
+    Ok(out)
+}
+
 fn get_daily_brief(workspace: &Path) -> Result<Value, String> {
-    let brief = brain_core::brief::daily_brief(workspace, memory::today_days());
+    let brief = brief_today(workspace);
     let markdown = brain_core::brief::brief_markdown(&brief);
     let mut out = serde_json::to_value(&brief).map_err(|e| e.to_string())?;
     out["markdown"] = markdown.into();
@@ -308,10 +349,7 @@ fn get_daily_brief(workspace: &Path) -> Result<Value, String> {
 /// Today's brief as a note, for a recipe prompt (`{{brief}}`) and for the
 /// copy that is saved when no model is available.
 pub fn daily_brief_markdown(workspace: &Path) -> String {
-    brain_core::brief::brief_markdown(&brain_core::brief::daily_brief(
-        workspace,
-        memory::today_days(),
-    ))
+    brain_core::brief::brief_markdown(&brief_today(workspace))
 }
 
 /// `{{recent_notes}}` for a recipe prompt: the user's notes that changed in
@@ -390,6 +428,66 @@ pub async fn brain_goal_answer(workspace: String, path: String, answer: String) 
 fn answer_goal(workspace: &Path, path: &str, answer: &str) -> Result<Value, String> {
     let abs = memory::resolve_existing(workspace, path)?;
     brain_core::review::answer_goal(workspace, &abs, answer)
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up drafts and people (brain_core::drafts, brain_core::people)
+// ---------------------------------------------------------------------------
+
+/// `{{follow_ups}}` for a recipe prompt: a plain draft for each thing
+/// another person owes the user and that has waited long enough. Empty
+/// when there is nothing to draft, and then the recipe run ends without
+/// calling a model.
+pub fn follow_ups_markdown(workspace: &Path) -> String {
+    use brain_core::drafts;
+    let today = memory::today_days();
+    drafts::follow_ups_markdown(&drafts::follow_ups(workspace, today), today)
+}
+
+/// The follow-up drafts for Home, each with the wording a recipe run
+/// saved for it if there is one.
+#[tauri::command]
+pub async fn brain_follow_ups(workspace: String) -> Result<Vec<brain_core::drafts::FollowUp>, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        brain_core::drafts::follow_ups_with_saved(&ws, memory::today_days())
+    })
+    .await
+    .map_err(|e| format!("brain_follow_ups join: {e}"))
+}
+
+/// What the user did with a draft: `sent` (they followed up themselves)
+/// or `later`. It records what the user said and sends nothing: the app
+/// has no way to send a message, and no agent tool does this.
+#[tauri::command]
+pub async fn brain_follow_up_mark(workspace: String, path: String, action: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || mark_follow_up(&ws, &path, &action))
+        .await
+        .map_err(|e| format!("brain_follow_up_mark join: {e}"))?
+}
+
+fn mark_follow_up(workspace: &Path, path: &str, action: &str) -> Result<Value, String> {
+    let abs = memory::resolve_existing(workspace, path)?;
+    brain_core::drafts::mark(workspace, &abs, action)
+}
+
+/// The people on record, for Home.
+#[tauri::command]
+pub async fn brain_people(workspace: String) -> Result<Vec<brain_core::people::PersonSummary>, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || brain_core::people::people(&ws, memory::today_days()))
+        .await
+        .map_err(|e| format!("brain_people join: {e}"))
+}
+
+/// Everything on record about one person, for Home.
+#[tauri::command]
+pub async fn brain_person_brief(workspace: String, name: String) -> Result<Value, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || get_person_brief(&ws, &json!({ "name": name })))
+        .await
+        .map_err(|e| format!("brain_person_brief join: {e}"))?
 }
 
 fn list_review_queue(workspace: &Path, args: &Value) -> Result<Value, String> {
@@ -481,6 +579,12 @@ fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
     let title = text(args, "title").ok_or("title: required")?;
     // Inside a direct-write run, stamp the note with the run that filed it.
     let origin = super::agent_zone::active_run_id(workspace);
+    // A person named for the first time gets a note. Inside a direct-write
+    // run that note belongs to the run: it is journalled, so Undo takes it
+    // back with the commitment.
+    let person_pending = super::agent_zone::before_write(workspace, "create_person", &json!({}))
+        .ok()
+        .flatten();
     let created = memory::create_commitment(
         workspace,
         &memory::NewCommitment {
@@ -496,10 +600,14 @@ fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
             origin: origin.as_deref(),
         },
     )?;
+    if let (Some(pending), Some(path)) = (person_pending, &created.person_note) {
+        super::agent_zone::after_write(workspace, pending, "create_person", &json!({ "path": path }));
+    }
     Ok(json!({
         "ok": true,
         "path": created.path,
         "source_verified": created.source_verified,
+        "person_note": created.person_note,
     }))
 }
 
@@ -552,6 +660,11 @@ pub async fn brain_tool(
 ) -> Result<Value, String> {
     let ws = PathBuf::from(workspace);
     let args = args.unwrap_or_else(|| json!({}));
+    if tool == "get_daily_brief" {
+        // So the brief on Home has today's calendar. Quiet when no
+        // calendar is connected or it cannot be reached.
+        super::calendar::refresh_if_stale().await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         dispatch(&ws, &tool, &args).unwrap_or_else(|| Err(format!("unknown memory tool: {tool}")))
     })
@@ -813,6 +926,70 @@ mod tests {
     }
 
     #[test]
+    fn people_and_follow_ups_reach_the_agent_and_the_app() {
+        use super::super::{agent_tools, agent_zone};
+        let vault = std::env::temp_dir().join(format!("prodigy-people-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Daily")).unwrap();
+        std::fs::write(vault.join("Daily/2026-12-01.md"), "Ben said he will send the contract.\n").unwrap();
+        let old = memory::format_date(memory::today_days() - 9);
+        std::fs::create_dir_all(vault.join("brain/commitments")).unwrap();
+        std::fs::write(
+            vault.join("brain/commitments/quote.md"),
+            format!("---\ntype: commitment\ntitle: \"Jonas sends the print quote\"\nstatus: waiting\nperson: \"[[Jonas]]\"\ncreated: {old}\n---\n# Jonas sends the print quote\n"),
+        )
+        .unwrap();
+
+        // Inside a run: the person note is part of the run and of its Undo.
+        let run_id = "20261201-000000-people";
+        let run_dir = vault.join(".solomd").join("agent-runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        agent_zone::begin(&vault, run_id, &run_dir);
+        let made = agent_tools::dispatch_tool_inner(
+            &vault,
+            "create_commitment",
+            json!({
+                "title": "Ben sends the contract",
+                "person": "Ben",
+                "waiting": true,
+                "source": "Daily/2026-12-01.md",
+                "source_quote": "Ben said he will send the contract."
+            }),
+        )
+        .unwrap();
+        assert_eq!(made["person_note"], "brain/people/ben.md");
+        let written = agent_zone::end(&vault);
+        assert_eq!(
+            written.iter().map(|w| (w.tool.as_str(), w.path.as_str())).collect::<Vec<_>>(),
+            vec![("create_person", "brain/people/ben.md"), ("create_commitment", "brain/commitments/ben-sends-the-contract.md")]
+        );
+
+        // The agent can read who is on record and a brief about one of them.
+        let people = dispatch(&vault, "list_people", &json!({})).unwrap().unwrap();
+        assert_eq!(people["count"], 2);
+        let brief = dispatch(&vault, "get_person_brief", &json!({ "name": "[[Ben]]" })).unwrap().unwrap();
+        assert_eq!(brief["they_owe"][0]["title"], "Ben sends the contract");
+        assert!(brief["markdown"].as_str().unwrap().contains("## Ben owes you"));
+        assert!(dispatch(&vault, "get_person_brief", &json!({ "name": "Zed" })).unwrap().unwrap_err().contains("People on record"));
+        // What the brief says about a person comes from their note.
+        let sent = super::super::outbound::for_model(Some(&vault), "get_person_brief", &json!({ "name": "Ben" }), &brief, false);
+        assert_eq!(sent.notes, vec!["brain/people/ben.md"]);
+
+        // Only the item that waited long enough gets a draft; marking it is
+        // the user's click, through the app.
+        let md = follow_ups_markdown(&vault);
+        assert!(md.contains("## Jonas sends the print quote") && !md.contains("## Ben sends the contract"), "{md}");
+        assert!(mark_follow_up(&vault, "../outside.md", "sent").is_err());
+        assert_eq!(mark_follow_up(&vault, "brain/commitments/quote.md", "sent").unwrap()["action"], "sent");
+        assert_eq!(follow_ups_markdown(&vault), "");
+
+        let report = agent_zone::undo(&vault, &run_dir).unwrap();
+        assert_eq!(report.removed.len(), 2, "{report:?}");
+        assert!(!vault.join("brain/people/ben.md").exists());
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
     fn the_user_decides_what_is_private() {
         let vault = std::env::temp_dir().join(format!("prodigy-privacy-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&vault);
@@ -987,6 +1164,11 @@ mod tests {
             "brain_privacy_set_folders", "privacy_set_folders", "brain_privacy_mark", "privacy_mark", "set_privacy",
             // A goal is changed by the user's answer and by nothing else.
             "brain_goal_answer", "answer_goal", "goal_answer",
+            // A draft is the user's to send. No agent marks one sent, and
+            // nothing sends one.
+            "brain_follow_up_mark", "mark_follow_up", "follow_up_mark", "send_follow_up", "send_message", "send_email",
+            // The calendar address is the user's to give and to take away.
+            "calendar_set_feed", "calendar_remove", "calendar_status",
         ] {
             assert!(dispatch(&vault, name, &json!({})).is_none(), "{name} must not be an agent tool");
             assert!(descriptor(name).is_none());

@@ -96,6 +96,7 @@ is fine.
 | `{{brief}}`       | Today's brief, assembled by the app from the memory notes (see "Recipes without tools") | All triggers |
 | `{{recent_notes}}` | Your notes that changed in the last 7 days, newest first, one path per line with its age. At most 30; notes under `brain/`, empty notes and notes over 100 KB are left out. `(none)` when nothing changed | All triggers |
 | `{{week}}` | The review of the last seven days as the app assembled it from the memory notes: what was made, closed and lost, which goals moved, which got no attention (as a question), and a plan. The weekly review recipe only rewords it. |
+| `{{follow_ups}}` | A plain draft for each thing another person owes the user and that has waited long enough (five days, or past its date), at most five. The follow-up recipe only words them; nothing is ever sent. When there is nothing to draft, the run ends without calling a model. |
 | `{{goals}}`       | Your active goals (notes with `type: goal`), one per line, with the `why` when the note has one. `(none recorded)` when there are none | All triggers |
 
 ---
@@ -119,7 +120,8 @@ Read tools are always available; write tools require `allow-write: true`.
 | `read_agent_trace`| Read another run's `trace.jsonl` — opens the door to self-correcting recipes |
 | `list_open_loops`, `list_opportunities`, `get_goal_context`, `build_context_pack` | Read the memory layer: open commitments, ranked opportunities, a goal with what serves it, a cited briefing on a topic |
 | `list_review_queue` | Proposals a check refused that wait for the user's decision (see "Review queue" below) |
-| `get_daily_brief` | Today's brief as assembled by the app: up to six items with reason, next step and source, plus the whole brief as Markdown |
+| `get_daily_brief` | Today's brief as assembled by the app: up to six items with reason, next step and source, plus the whole brief as Markdown. With a calendar connected in the app, also today's and tomorrow's events |
+| `list_people`, `get_person_brief` | The people on record, and everything about one of them: what the user owes them, what they owe the user, what was closed lately, and where they were last mentioned |
 
 ### Write (requires `allow-write: true`)
 

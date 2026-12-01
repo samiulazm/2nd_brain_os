@@ -92,6 +92,52 @@ pub struct Brief {
     pub past_their_date: usize,
     pub live_opportunities: usize,
     pub waiting_for_review: usize,
+    /// What the user's calendar has today and tomorrow, when the caller
+    /// has one to offer (see `add_calendar`). Empty otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendar: Vec<BriefEvent>,
+    /// Events left out because a day had more than `MAX_EVENTS_A_DAY`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub calendar_more: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One calendar entry in the brief.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BriefEvent {
+    /// `Today` or `Tomorrow`.
+    pub when: &'static str,
+    /// `09:00 to 09:30`, `14:00` or `All day`.
+    pub time: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+/// A day in the brief lists at most this many calendar entries.
+pub const MAX_EVENTS_A_DAY: usize = 8;
+
+/// Put today's and tomorrow's events into a brief. The events come from
+/// the user's calendar feed, which the app reads; this crate never
+/// fetches anything.
+pub fn add_calendar(brief: &mut Brief, events: &[crate::calendar::Event], today: i64) {
+    brief.calendar.clear();
+    brief.calendar_more = 0;
+    for (day, when) in [(today, "Today"), (today + 1, "Tomorrow")] {
+        let on_day: Vec<&crate::calendar::Event> = events.iter().filter(|e| e.day == day).collect();
+        brief.calendar_more += on_day.len().saturating_sub(MAX_EVENTS_A_DAY);
+        for e in on_day.into_iter().take(MAX_EVENTS_A_DAY) {
+            brief.calendar.push(BriefEvent {
+                when,
+                time: e.time_text(),
+                title: e.title.clone(),
+                location: e.location.clone(),
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +522,8 @@ pub fn daily_brief(workspace: &Path, today: i64) -> Brief {
         past_their_date: loops.iter().filter(|l| l.overdue).count(),
         live_opportunities: opps.len(),
         waiting_for_review: memory::review_queue(workspace, false).len(),
+        calendar: Vec::new(),
+        calendar_more: 0,
     }
 }
 
@@ -537,6 +585,24 @@ pub fn brief_markdown(brief: &Brief) -> String {
             out.push_str(&format!(", from [[{}]]", stem(&src.replace('\\', "/"))));
         }
         out.push('\n');
+    }
+
+    if !brief.calendar.is_empty() {
+        out.push_str("\n## On the calendar\n");
+        for when in ["Today", "Tomorrow"] {
+            let lines: Vec<&BriefEvent> = brief.calendar.iter().filter(|e| e.when == when).collect();
+            if lines.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("\n{when}:\n"));
+            for e in lines {
+                let place = e.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
+                out.push_str(&format!("- {}: {}{place}\n", e.time, e.title));
+            }
+        }
+        if brief.calendar_more > 0 {
+            out.push_str(&format!("\nAnd {} more on the calendar.\n", brief.calendar_more));
+        }
     }
 
     let mut counts: Vec<String> = Vec::new();
@@ -818,5 +884,37 @@ mod tests {
         );
         assert!(!md.contains("## Safe to let go"), "{md}");
         let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn the_calendar_is_part_of_the_brief_when_there_is_one() {
+        use crate::calendar::Event;
+        let v = vault("calendar");
+        let today = parse_date("2026-12-01").unwrap();
+        let mut brief = daily_brief(&v, today);
+        // No calendar: the brief says nothing about one.
+        assert!(!brief_markdown(&brief).contains("calendar"));
+        assert!(serde_json::to_value(&brief).unwrap().get("calendar").is_none());
+
+        let mut events = vec![
+            Event { day: today, start: Some(540), end: Some(570), title: "Standup".into(), location: Some("Room 2".into()) },
+            Event { day: today + 1, start: None, end: None, title: "Conference".into(), location: None },
+            Event { day: today + 2, start: Some(600), end: None, title: "Not shown: the day after".into(), location: None },
+        ];
+        for n in 0..10 {
+            events.push(Event { day: today, start: Some(600 + n), end: None, title: format!("Call {n}"), location: None });
+        }
+        add_calendar(&mut brief, &events, today);
+        assert_eq!(brief.calendar.iter().filter(|e| e.when == "Today").count(), MAX_EVENTS_A_DAY);
+        assert_eq!(brief.calendar_more, 3);
+        let md = brief_markdown(&brief);
+        for part in [
+            "\n## On the calendar\n\nToday:\n- 09:00 to 09:30: Standup (Room 2)\n- 10:00: Call 0\n",
+            "\nTomorrow:\n- All day: Conference\n",
+            "\nAnd 3 more on the calendar.\n",
+        ] {
+            assert!(md.contains(part), "missing {part:?} in\n{md}");
+        }
+        assert!(!md.contains("Not shown"), "{md}");
     }
 }

@@ -113,6 +113,7 @@ pub mod recipe_runner;
 // the loop that drives them (which needs the recipe runner).
 pub mod on_change;
 pub mod outbound;
+pub mod calendar;
 // Prodigy Brain — background presence, the part with no desktop in it. The
 // tray half (presence_tray.rs) is desktop only and lives in runner.rs.
 pub mod presence;
@@ -506,6 +507,13 @@ pub fn run() {
             brain_tools::brain_weekly_review,
             brain_tools::brain_goal_questions,
             brain_tools::brain_goal_answer,
+            brain_tools::brain_follow_ups,
+            brain_tools::brain_follow_up_mark,
+            brain_tools::brain_people,
+            brain_tools::brain_person_brief,
+            calendar::calendar_status,
+            calendar::calendar_set_feed,
+            calendar::calendar_remove,
             trust::trust_report,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,

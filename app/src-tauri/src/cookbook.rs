@@ -92,6 +92,10 @@ const BUNDLED: &[Bundled] = &[
         file_stem: "15-brain-weekly-review",
         yaml: include_str!("../cookbook/15-brain-weekly-review.yml"),
     },
+    Bundled {
+        file_stem: "16-follow-up-drafts",
+        yaml: include_str!("../cookbook/16-follow-up-drafts.yml"),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]

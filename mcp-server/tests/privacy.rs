@@ -120,3 +120,41 @@ fn private_notes_never_appear_in_a_reply() {
     assert!(!ws.join("Health/new.md").exists());
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// People, through the binary: a commitment that names someone new makes
+/// their note, and a brief about them never draws on a private note.
+#[test]
+fn a_person_gets_a_note_and_a_brief() {
+    let ws = fresh_dir("people");
+    put(&ws, "Daily/monday.md", "# Monday\n\nBen said he will send the contract.\n");
+    put(&ws, "Daily/diary.md", "---\nai: never\n---\n# Diary\n\nBen worries me, between us.\n");
+
+    use serde_json::json as j;
+    let frames = call(&ws, &[
+        ("create_commitment", j!({
+            "title": "Ben sends the contract", "person": "Ben", "waiting": true,
+            "source": "Daily/monday.md", "source_quote": "Ben said he will send the contract."
+        })),
+    ]);
+    // The server answers calls as they come in, so the reads go in a second
+    // session, after the note exists.
+    let created = frames[0].clone();
+    let mut frames = vec![created];
+    frames.extend(call(&ws, &[
+        ("list_people", j!({})),
+        ("get_person_brief", j!({"name": "Ben"})),
+        ("get_person_brief", j!({"name": "Zed"})),
+    ]));
+    assert!(!is_error(&frames[0]), "{}", text(&frames[0]));
+    assert!(text(&frames[0]).contains("brain/people/ben.md"), "{}", text(&frames[0]));
+    let raw = std::fs::read_to_string(ws.join("brain/people/ben.md")).unwrap();
+    assert!(raw.contains("type: person") && raw.contains("# Ben"), "{raw}");
+
+    assert!(text(&frames[1]).contains("they_owe"), "{}", text(&frames[1]));
+    let brief = text(&frames[2]);
+    assert!(!is_error(&frames[2]), "{brief}");
+    assert!(brief.contains("Ben owes you") && brief.contains("Ben sends the contract") && brief.contains("Daily/monday.md"), "{brief}");
+    assert!(!brief.contains("worries me") && !brief.contains("diary"), "a private note leaked: {brief}");
+    assert!(is_error(&frames[3]) && text(&frames[3]).contains("nothing on record about Zed"), "{}", text(&frames[3]));
+    let _ = std::fs::remove_dir_all(&ws);
+}

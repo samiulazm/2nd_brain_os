@@ -64,6 +64,8 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "build_context_pack",
     "list_review_queue",
     "get_daily_brief",
+    "list_people",
+    "get_person_brief",
     "create_capture",
     "create_commitment",
     "create_opportunity",
@@ -1476,6 +1478,22 @@ tools:
         ctx.vars.insert("week".into(), "# Weekly review, the 7 days to Tuesday".into());
         let prompt = r.resolved_prompt(&ctx);
         assert!(prompt.contains("# Weekly review, the 7 days to Tuesday") && !prompt.contains("{{"), "{prompt}");
+    }
+
+    #[test]
+    fn the_bundled_follow_up_drafts_need_no_tools() {
+        let r = parse_recipe(include_str!("../cookbook/16-follow-up-drafts.yml"), None).expect("bundled drafts parse");
+        assert_eq!(r.trigger, TriggerKind::Schedule);
+        assert_eq!(r.write_mode, WriteMode::Zone);
+        // Nothing that reads the vault and nothing that could send: the
+        // model only words the drafts the app prepared.
+        assert!(r.tools.is_empty(), "{:?}", r.tools);
+        assert!(r.uses_var("follow_ups"));
+        assert_eq!(r.output.as_deref(), Some("brain/drafts/{{date:YYYY-MM-DD}}.md"));
+        let mut ctx = TriggerCtx { workspace: PathBuf::from("/vault"), ..Default::default() };
+        ctx.vars.insert("follow_ups".into(), "# Follow-up drafts for Tuesday 1 Dec 2026".into());
+        let prompt = r.resolved_prompt(&ctx);
+        assert!(prompt.contains("# Follow-up drafts for Tuesday 1 Dec 2026") && !prompt.contains("{{"), "{prompt}");
     }
 
     #[test]

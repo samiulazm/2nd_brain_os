@@ -869,6 +869,8 @@ pub async fn run_recipe(
     // The model is handed finished facts to word, so the recipe needs no
     // tools, and the same text is what gets saved if no model can be reached.
     let brief = if recipe.uses_var("brief") {
+        // Today's calendar is part of the brief when one is connected.
+        super::calendar::refresh_if_stale().await;
         let ws = workspace.to_path_buf();
         tauri::async_runtime::spawn_blocking(move || super::brain_tools::daily_brief_markdown(&ws))
             .await
@@ -882,11 +884,14 @@ pub async fn run_recipe(
     // `{{recent_notes}}` and `{{goals}}`: facts the app can state, so a
     // recipe does not spend model turns (and tools) finding them out.
     type Gather = fn(&Path) -> String;
-    let gathered: [(&str, Gather); 3] = [
+    let gathered: [(&str, Gather); 4] = [
         ("recent_notes", super::brain_tools::recent_notes_markdown),
         ("goals", super::brain_tools::goals_markdown),
         // The week as the app counted it: the weekly review only words it.
         ("week", super::brain_tools::weekly_review_markdown),
+        // Plain drafts for what other people owe the user: the follow-up
+        // recipe only words them. Empty when nothing has waited long enough.
+        ("follow_ups", super::brain_tools::follow_ups_markdown),
     ];
     for (name, gather) in gathered {
         if !recipe.uses_var(name) {
@@ -899,7 +904,14 @@ pub async fn run_recipe(
     }
     // What is saved if no model can be reached: the brief or the review as
     // the app assembled it, whichever this recipe is about.
-    let assembled = brief.clone().or_else(|| ctx.vars.get("week").cloned());
+    let assembled = brief
+        .clone()
+        .or_else(|| ctx.vars.get("week").cloned())
+        .or_else(|| ctx.vars.get("follow_ups").cloned());
+    // A recipe that words follow-up drafts has nothing to do when there
+    // are none: it ends here, with no model call and no note.
+    let nothing_to_do =
+        recipe.uses_var("follow_ups") && ctx.vars.get("follow_ups").is_some_and(|t| t.trim().is_empty());
     let output = recipe.resolved_output(&ctx).map(|path| RunOutput {
         path,
         fallback: assembled,
@@ -922,18 +934,26 @@ pub async fn run_recipe(
     // / `tool_result` lines onto the run handle's trace; we don't write
     // those here.
     let final_meta_arc = Arc::new(Mutex::new(meta));
-    let exec = run_recipe_chat_loop(
-        app,
-        workspace,
-        recipe,
-        &prompt_resolved,
-        Arc::clone(&handle),
-        Arc::clone(&final_meta_arc),
-        &branch_name,
-        &run_id,
-        output.as_ref(),
-    )
-    .await;
+    let exec = if nothing_to_do {
+        let _ = handle.append_step(serde_json::json!({
+            "kind": "note",
+            "text": "nothing has waited long enough for a follow-up: no model was called and nothing was written",
+        }));
+        Ok(())
+    } else {
+        run_recipe_chat_loop(
+            app,
+            workspace,
+            recipe,
+            &prompt_resolved,
+            Arc::clone(&handle),
+            Arc::clone(&final_meta_arc),
+            &branch_name,
+            &run_id,
+            output.as_ref(),
+        )
+        .await
+    };
 
     let mut final_meta = final_meta_arc.lock().unwrap().clone();
     final_meta.ended_at = Some(Utc::now().timestamp());

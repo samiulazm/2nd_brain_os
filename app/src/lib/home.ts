@@ -37,6 +37,26 @@ export interface Brief {
   live_opportunities: number;
   waiting_for_review: number;
   markdown: string;
+  /** Today's and tomorrow's calendar, when one is connected. */
+  calendar?: BriefEvent[];
+  /** Entries left out because a day had too many. */
+  calendar_more?: number;
+}
+
+/** One calendar entry in the brief. */
+export interface BriefEvent {
+  when: 'Today' | 'Tomorrow';
+  /** `09:00 to 09:30`, `14:00` or `All day`. */
+  time: string;
+  title: string;
+  location?: string;
+}
+
+/** The brief's calendar entries by day, in the order they are shown. */
+export function calendarDays(events: BriefEvent[] | undefined): { when: BriefEvent['when']; events: BriefEvent[] }[] {
+  return (['Today', 'Tomorrow'] as const)
+    .map((when) => ({ when, events: (events ?? []).filter((e) => e.when === when) }))
+    .filter((d) => d.events.length > 0);
 }
 
 /** One open loop, as `list_open_loops` returns it. */
@@ -323,4 +343,100 @@ export function openHomeAtLaunch(
 ): boolean {
   if (!homeOnLaunch(read)) return false;
   return worthOpening(brief) || !setupSeen(folder, read);
+}
+
+/** A draft for something another person owes the user (brain_follow_ups). */
+export interface FollowUp {
+  title: string;
+  /** Vault-relative path of the commitment note. */
+  path: string;
+  person?: string;
+  days_waiting: number;
+  reason: string;
+  /** The message. The app never sends it. */
+  draft: string;
+  /** True when a model worded it, false for the plain draft. */
+  worded: boolean;
+  times_sent: number;
+}
+
+/**
+ * What the user can say about a draft, in the order shown: they sent it
+ * themselves, the other person has done the thing, or not now.
+ */
+export const FOLLOW_UP_ANSWERS = ['sent', 'done', 'later'] as const;
+export type FollowUpAnswer = (typeof FOLLOW_UP_ANSWERS)[number];
+
+/** One person on record (brain_people). */
+export interface PersonSummary {
+  name: string;
+  path?: string;
+  you_owe: number;
+  they_owe: number;
+  past_date: number;
+}
+
+export interface PersonLine {
+  title: string;
+  path: string;
+  note: string;
+}
+
+/** Everything on record about one person (brain_person_brief). */
+export interface PersonBrief {
+  name: string;
+  path?: string;
+  about: string;
+  you_owe: PersonLine[];
+  they_owe: PersonLine[];
+  closed: PersonLine[];
+  last_mentioned?: { path: string; day: string; days_ago: number };
+  mentioned_in: { path: string; day: string; days_ago: number }[];
+  mentions: number;
+}
+
+/** Home lists at most this many people. */
+export const HOME_PEOPLE = 6;
+
+/** The people Home lists: those with something open, in the order given. */
+export function peopleOnHome(people: PersonSummary[]): PersonSummary[] {
+  return people.filter((p) => p.you_owe + p.they_owe > 0).slice(0, HOME_PEOPLE);
+}
+
+/** What is open with a person, as translation keys and their numbers. */
+export function personCounts(p: PersonSummary): { key: string; n: number }[] {
+  const out: { key: string; n: number }[] = [];
+  if (p.you_owe > 0) out.push({ key: 'home.peopleYouOwe', n: p.you_owe });
+  if (p.they_owe > 0) out.push({ key: 'home.peopleTheyOwe', n: p.they_owe });
+  if (p.past_date > 0) out.push({ key: 'home.peoplePast', n: p.past_date });
+  return out;
+}
+
+/** One calendar event, as the app holds it. */
+export interface CalendarEvent {
+  day: number;
+  start?: number;
+  end?: number;
+  title: string;
+  location?: string;
+}
+
+/** Whether a calendar is connected (calendar_status). Never the address. */
+export interface CalendarStatus {
+  connected: boolean;
+  host?: string;
+  fetched_at?: number;
+  error?: string;
+  today: CalendarEvent[];
+  tomorrow: CalendarEvent[];
+}
+
+/**
+ * Can this be an address of a calendar feed? A quick check before the app
+ * is asked; the app checks again and reads the feed before keeping it.
+ */
+export function looksLikeFeedAddress(text: string): boolean {
+  const a = text.trim();
+  if (!a || /\s/.test(a)) return false;
+  return /^(https|webcals?):\/\/[^/]+\/.+/i.test(a) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/.+/i.test(a);
 }

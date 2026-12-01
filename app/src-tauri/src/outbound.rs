@@ -88,6 +88,8 @@ fn notes_in(workspace: Option<&Path>, tool: &str, args: &Value, result: &Value) 
         // Each entry carries the note's first lines.
         "list_notes" => each(&result["notes"], "path"),
         "build_context_pack" => each(&result["sources"], "path"),
+        // The first lines of the person's own note are in the brief.
+        "get_person_brief" => result.get("path").and_then(|v| v.as_str()).map(|p| vec![rel(p)]).unwrap_or_default(),
         _ => Vec::new(),
     };
     notes.sort();

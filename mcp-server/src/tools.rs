@@ -311,6 +311,22 @@ pub struct ListOpportunitiesArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ListPeopleArgs {
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetPersonBriefArgs {
+    /// The person's name, as written in the notes or as a [[wikilink]].
+    pub name: String,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct GetGoalContextArgs {
     /// The goal: its title, file stem, or workspace-relative path.
     pub goal: String,
@@ -1008,6 +1024,48 @@ impl SoloMdServer {
         ]))
     }
 
+    /// The people on record.
+    #[tool(
+        name = "list_people",
+        description = "List the people on record in the vault: everyone with a person note (front matter `type: person`) or named in an open commitment. Each has how many things the user owes them (`you_owe`), how many they owe the user (`they_owe`) and how many of the user's are past their date. Those with something past its date come first. Private notes are never read."
+    )]
+    pub async fn list_people(
+        &self,
+        args: Parameters<ListPeopleArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let people = brain_core::people::people(workspace, memory::today_days());
+        Ok(CallToolResult::success(vec![
+            Content::json(serde_json::json!({ "count": people.len(), "people": people }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
+    /// Everything on record about one person.
+    #[tool(
+        name = "get_person_brief",
+        description = "Everything on record about one person, assembled from the memory notes with no model involved: what the user owes them, what they owe the user, what was closed in the last 30 days, and the notes that mention them most recently. `markdown` holds the whole brief as a note with a source on every line. Use it before the user writes to or meets someone. Read-only. If nothing is on record, the error lists the people there is something about."
+    )]
+    pub async fn get_person_brief(
+        &self,
+        args: Parameters<GetPersonBriefArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let brief = brain_core::people::person_brief(workspace, memory::today_days(), &args.0.name)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let markdown = brain_core::people::person_brief_markdown(&brief);
+        let mut out = serde_json::to_value(&brief)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        out["markdown"] = markdown.into();
+        Ok(CallToolResult::success(vec![
+            Content::json(out).map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
     /// Everything attached to one goal.
     #[tool(
         name = "get_goal_context",
@@ -1090,7 +1148,7 @@ impl SoloMdServer {
     /// Record a promise as a commitment note. Gated by `--allow-write`.
     #[tool(
         name = "create_commitment",
-        description = "Record something the user promised or is waiting on as a commitment note under `brain/commitments/` (front matter `type: commitment`). Requires --allow-write. Pass `due` as YYYY-MM-DD, and `person`, `goal` and `source` as note names so they become wikilinks. Set `waiting` true when the other person owes the user. Pass `source_quote` with the sentence the commitment was read from, word for word: if `source` is a note in the vault and the sentence is not in it, the call is refused, which guards against recording a promise nobody made. Set `confidence` (0-1) below 1 when the commitment was inferred rather than stated. Refuses a second open commitment with the same title, and never overwrites a note. Returns the path and `source_verified`."
+        description = "Record something the user promised or is waiting on as a commitment note under `brain/commitments/` (front matter `type: commitment`). Requires --allow-write. Pass `due` as YYYY-MM-DD, and `person`, `goal` and `source` as note names so they become wikilinks. Set `waiting` true when the other person owes the user. Pass `source_quote` with the sentence the commitment was read from, word for word: if `source` is a note in the vault and the sentence is not in it, the call is refused, which guards against recording a promise nobody made. Set `confidence` (0-1) below 1 when the commitment was inferred rather than stated. Refuses a second open commitment with the same title, and never overwrites a note. A person named for the first time gets a note of their own under `brain/people/`. Returns the path, `source_verified` and, when one was made, `person_note`."
     )]
     pub async fn create_commitment(
         &self,
@@ -1126,6 +1184,7 @@ impl SoloMdServer {
                 "ok": true,
                 "path": created.path,
                 "source_verified": created.source_verified,
+                "person_note": created.person_note,
             }))
             .map_err(|e| McpError::internal_error(e.to_string(), None))?
         ]))
@@ -1600,7 +1659,8 @@ impl ServerHandler for SoloMdServer {
                  create_capture + create_commitment + create_opportunity + set_memory_status. \
                  Memory tools read notes typed in front matter \
                  (type: commitment | opportunity | goal | person): list_open_loops, \
-                 list_opportunities, get_goal_context, build_context_pack, list_review_queue, get_daily_brief. {workspace_blurb}"
+                 list_opportunities, get_goal_context, build_context_pack, list_review_queue, get_daily_brief, \
+                 list_people, get_person_brief. {workspace_blurb}"
             ))
     }
 }

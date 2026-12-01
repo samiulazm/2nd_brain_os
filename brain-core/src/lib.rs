@@ -18,6 +18,9 @@
 pub mod vault;
 
 pub mod brief;
+pub mod calendar;
+pub mod drafts;
+pub mod people;
 pub mod privacy;
 pub mod redact;
 pub mod recent;

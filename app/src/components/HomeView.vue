@@ -41,6 +41,16 @@ import {
   GOAL_ANSWERS,
   type GoalAnswer,
   type GoalQuestion,
+  FOLLOW_UP_ANSWERS,
+  calendarDays,
+  looksLikeFeedAddress,
+  peopleOnHome,
+  personCounts,
+  type CalendarStatus,
+  type FollowUp,
+  type FollowUpAnswer,
+  type PersonBrief,
+  type PersonSummary,
   scanActive,
   scanSizes,
   setupSeen,
@@ -82,6 +92,18 @@ const summary = ref<FeedbackSummary | null>(null);
 // Goals that look like they are drifting, each with a question.
 const goalQuestions = ref<GoalQuestion[]>([]);
 const answering = ref('');
+// Drafts for what other people owe the user. Never sent by the app.
+const followUps = ref<FollowUp[]>([]);
+// People with something open, and the brief of the one that is opened.
+const people = ref<PersonSummary[]>([]);
+const openPerson = ref('');
+const personBrief = ref<PersonBrief | null>(null);
+// The calendar: whether one is connected, and the form to connect one.
+const calendar = ref<CalendarStatus | null>(null);
+const calendarForm = ref(false);
+const calendarAddress = ref('');
+const calendarBusy = ref(false);
+const calendarError = ref('');
 // The vault scan.
 const scanPlan = ref<ScanPlan | null>(null);
 const scanSize = ref(0);
@@ -139,6 +161,18 @@ async function refresh() {
     goalQuestions.value = await invoke<GoalQuestion[]>('brain_goal_questions', { workspace: folder.value }).catch(
       () => [],
     );
+    const [f, p, c] = await Promise.all([
+      invoke<FollowUp[]>('brain_follow_ups', { workspace: folder.value }).catch(() => []),
+      invoke<PersonSummary[]>('brain_people', { workspace: folder.value }).catch(() => []),
+      invoke<CalendarStatus>('calendar_status').catch(() => null),
+    ]);
+    followUps.value = f;
+    people.value = peopleOnHome(p);
+    calendar.value = c;
+    if (openPerson.value && !people.value.some((x) => x.name === openPerson.value)) {
+      openPerson.value = '';
+      personBrief.value = null;
+    }
     if (!scanActive(scan.value)) void loadScanPlan();
     if (loops.value) await loadLoops();
     failed.value = '';
@@ -322,6 +356,96 @@ async function answerGoal(goal: GoalQuestion, choice: GoalAnswer) {
   }
 }
 
+/** Copy a draft so the user can paste it where they write to people. */
+async function copyDraft(item: FollowUp) {
+  try {
+    await navigator.clipboard.writeText(item.draft);
+    toasts.success(t('home.followCopied'));
+  } catch (e) {
+    toasts.error(String(e));
+  }
+}
+
+/**
+ * What the user says about a draft. "sent" and "later" rest the item for a
+ * week; "done" closes the commitment. None of them sends anything.
+ */
+async function answerFollowUp(item: FollowUp, choice: FollowUpAnswer) {
+  if (!folder.value || answering.value) return;
+  answering.value = item.path;
+  try {
+    if (choice === 'done') {
+      await invoke('brain_feedback', { workspace: folder.value, path: item.path, feedback: 'done' });
+    } else {
+      await invoke('brain_follow_up_mark', { workspace: folder.value, path: item.path, action: choice });
+    }
+    toasts.success(t('home.followDone_' + choice));
+    await refresh();
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    answering.value = '';
+  }
+}
+
+/** Open or close what is on record about a person. */
+async function togglePerson(person: PersonSummary) {
+  if (!folder.value) return;
+  if (openPerson.value === person.name) {
+    openPerson.value = '';
+    personBrief.value = null;
+    return;
+  }
+  try {
+    personBrief.value = await invoke<PersonBrief>('brain_person_brief', { workspace: folder.value, name: person.name });
+    openPerson.value = person.name;
+  } catch (e) {
+    toasts.error(String(e));
+  }
+}
+
+function personMeta(person: PersonSummary): string {
+  return personCounts(person)
+    .map((c) => t(c.key, { n: c.n }))
+    .join(' · ');
+}
+
+/** Connect a calendar. The app reads the feed once before it keeps the address. */
+async function connectCalendar() {
+  if (calendarBusy.value) return;
+  if (!looksLikeFeedAddress(calendarAddress.value)) {
+    calendarError.value = t('home.calBadAddress');
+    return;
+  }
+  calendarBusy.value = true;
+  calendarError.value = '';
+  try {
+    calendar.value = await invoke<CalendarStatus>('calendar_set_feed', { address: calendarAddress.value });
+    calendarAddress.value = '';
+    calendarForm.value = false;
+    toasts.success(t('home.calConnected'));
+    await refresh();
+  } catch (e) {
+    calendarError.value = String(e);
+  } finally {
+    calendarBusy.value = false;
+  }
+}
+
+async function disconnectCalendar() {
+  if (calendarBusy.value) return;
+  calendarBusy.value = true;
+  try {
+    calendar.value = await invoke<CalendarStatus>('calendar_remove');
+    toasts.success(t('home.calRemoved'));
+    await refresh();
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    calendarBusy.value = false;
+  }
+}
+
 function due(loop: OpenLoop): string {
   const phrase = duePhrase(loop.days_until_due);
   return t(phrase.key, { n: phrase.n });
@@ -455,6 +579,20 @@ onBeforeUnmount(() => {
         >
           {{ showAll ? t('home.showFewer') : t('home.showAll', { n: moreCount }) }}
         </button>
+
+        <div v-if="brief.calendar?.length" class="home__calendar" data-testid="home-calendar-events">
+          <div class="home__slot">{{ t('home.calHeading') }}</div>
+          <template v-for="day in calendarDays(brief.calendar)" :key="day.when">
+            <div class="home__cal-day">{{ t(day.when === 'Today' ? 'home.calToday' : 'home.calTomorrow') }}</div>
+            <ul class="home__list home__list--tight">
+              <li v-for="(e, i) in day.events" :key="day.when + i" class="home__list-row">
+                <span class="home__cal-title">{{ e.title }}<template v-if="e.location"> · {{ e.location }}</template></span>
+                <span class="home__meta">{{ e.time }}</span>
+              </li>
+            </ul>
+          </template>
+          <p v-if="brief.calendar_more" class="home__hint">{{ t('home.calMore', { n: brief.calendar_more }) }}</p>
+        </div>
       </section>
 
       <!-- A goal that got no attention: asked about, never judged -->
@@ -479,6 +617,88 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </article>
+      </section>
+
+      <!-- Drafts for what other people owe the user. Copied, never sent. -->
+      <section v-if="followUps.length" class="home__section" aria-labelledby="home-follow" data-testid="home-follow-ups">
+        <h2 id="home-follow" class="home__h2">{{ t('home.followHeading') }}</h2>
+        <p class="home__hint">{{ t('home.followIntro') }}</p>
+        <article v-for="item in followUps" :key="item.path" class="home__item" :data-follow-item="item.path">
+          <div class="home__item-head">
+            <button class="home__link" type="button" @click="openNote(item.path)">{{ item.title }}</button>
+            <span class="home__chip">{{ t(item.worded ? 'home.followWorded' : 'home.followPlain') }}</span>
+          </div>
+          <p class="home__reason">{{ item.reason }}</p>
+          <pre class="home__draft" data-follow="draft">{{ item.draft }}</pre>
+          <div class="home__answers" role="group" :aria-label="t('home.followHeading')">
+            <button class="home__answer home__answer--on" type="button" data-follow="copy" @click="copyDraft(item)">
+              {{ t('home.follow_copy') }}
+            </button>
+            <button
+              v-for="choice in FOLLOW_UP_ANSWERS"
+              :key="choice"
+              class="home__answer"
+              type="button"
+              :data-follow="choice"
+              :disabled="answering === item.path"
+              @click="answerFollowUp(item, choice)"
+            >
+              {{ t('home.follow_' + choice) }}
+            </button>
+          </div>
+        </article>
+      </section>
+
+      <!-- People with something open -->
+      <section v-if="people.length" class="home__section" aria-labelledby="home-people" data-testid="home-people">
+        <h2 id="home-people" class="home__h2">{{ t('home.peopleHeading') }}</h2>
+        <ul class="home__list">
+          <li v-for="person in people" :key="person.name" class="home__person">
+            <div class="home__list-row">
+              <button
+                class="home__link"
+                type="button"
+                :data-person="person.name"
+                :aria-expanded="openPerson === person.name"
+                @click="togglePerson(person)"
+              >
+                {{ person.name }}
+              </button>
+              <span class="home__meta">{{ personMeta(person) }}</span>
+            </div>
+            <div v-if="openPerson === person.name && personBrief" class="home__person-brief" data-testid="home-person-brief">
+              <p v-if="personBrief.about" class="home__reason">{{ personBrief.about }}</p>
+              <p class="home__hint">
+                {{
+                  personBrief.last_mentioned
+                    ? t('home.personMentioned', { day: personBrief.last_mentioned.day, n: personBrief.mentions })
+                    : t('home.personNotMentioned')
+                }}
+              </p>
+              <template
+                v-for="group in [
+                  { key: 'home.personYouOwe', lines: personBrief.you_owe },
+                  { key: 'home.personTheyOwe', lines: personBrief.they_owe },
+                  { key: 'home.personClosed', lines: personBrief.closed },
+                ]"
+                :key="group.key"
+              >
+                <template v-if="group.lines.length">
+                  <div class="home__cal-day">{{ t(group.key, { name: personBrief.name }) }}</div>
+                  <ul class="home__list home__list--tight">
+                    <li v-for="line in group.lines" :key="line.path" class="home__person-line">
+                      <button class="home__link" type="button" @click="openNote(line.path)">{{ line.title }}</button>
+                      <span class="home__hint">{{ line.note }}</span>
+                    </li>
+                  </ul>
+                </template>
+              </template>
+              <button v-if="personBrief.path" class="home__more" type="button" @click="openNote(personBrief.path)">
+                {{ t('home.personOpenNote') }}
+              </button>
+            </div>
+          </li>
+        </ul>
       </section>
 
       <!-- 2. Capture -->
@@ -662,6 +882,59 @@ onBeforeUnmount(() => {
     </template>
 
     <p v-else-if="loading" class="home__empty">{{ t('home.loading') }}</p>
+
+    <section v-if="folder && calendar" class="home__section" aria-labelledby="home-cal" data-testid="home-calendar">
+      <h2 id="home-cal" class="home__h2">{{ t('home.calSetupHeading') }}</h2>
+      <template v-if="calendar.connected">
+        <p class="home__reason" data-calendar="on">
+          {{ t('home.calOn', { host: calendar.host ?? '', today: calendar.today.length, tomorrow: calendar.tomorrow.length }) }}
+        </p>
+        <p v-if="calendar.error" class="home__hint" data-calendar="error">{{ t('home.calError', { error: calendar.error }) }}</p>
+        <div class="home__row">
+          <button class="home__btn" type="button" data-calendar="remove" :disabled="calendarBusy" @click="disconnectCalendar">
+            {{ t('home.calRemove') }}
+          </button>
+        </div>
+      </template>
+      <template v-else-if="!calendarForm">
+        <p class="home__reason" data-calendar="off">{{ t('home.calOff') }}</p>
+        <div class="home__row">
+          <button class="home__btn" type="button" data-calendar="open" @click="calendarForm = true">
+            {{ t('home.calConnect') }}
+          </button>
+        </div>
+      </template>
+      <template v-else>
+        <label class="home__hint" for="home-cal-address">{{ t('home.calAddress') }}</label>
+        <input
+          id="home-cal-address"
+          v-model="calendarAddress"
+          class="home__textarea home__input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          data-calendar="address"
+          placeholder="https://…/basic.ics"
+          @keydown.enter.prevent="connectCalendar"
+        />
+        <p class="home__hint">{{ t('home.calHelp') }}</p>
+        <p v-if="calendarError" class="home__reason" data-calendar="form-error">{{ calendarError }}</p>
+        <div class="home__row">
+          <button
+            class="home__btn home__btn--primary"
+            type="button"
+            data-calendar="save"
+            :disabled="calendarBusy || !calendarAddress.trim()"
+            @click="connectCalendar"
+          >
+            {{ t('home.calSave') }}
+          </button>
+          <button class="home__btn" type="button" data-calendar="cancel" @click="calendarForm = false; calendarError = ''">
+            {{ t('home.calCancel') }}
+          </button>
+        </div>
+      </template>
+    </section>
 
     <p v-if="hasVerdicts(summary)" class="home__summary">
       {{
@@ -914,6 +1187,57 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--text-faint);
   white-space: nowrap;
+}
+.home__calendar {
+  margin-top: 18px;
+}
+.home__cal-day {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.home__cal-title {
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.home__list--tight {
+  margin-top: 2px;
+}
+.home__draft {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.home__person {
+  list-style: none;
+}
+.home__person-brief {
+  padding: 8px 0 12px 12px;
+  border-left: 2px solid var(--border);
+  margin: 6px 0 8px;
+}
+.home__person-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 0;
+}
+.home__person-line .home__link {
+  font-size: 13px;
+  text-align: left;
+}
+.home__input {
+  margin-top: 6px;
+  resize: none;
 }
 .home__foot {
   margin-top: 32px;

@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  FOLLOW_UP_ANSWERS,
+  HOME_PEOPLE,
+  calendarDays,
+  looksLikeFeedAddress,
+  peopleOnHome,
+  personCounts,
+  type BriefEvent,
+  type PersonSummary,
   HOME_FIRST,
   HOME_ON_LAUNCH_KEY,
   absolutePath,
@@ -172,4 +180,40 @@ test('setup is three required steps, and a folder remembers it was done', () => 
   // ...unless the user switched the auto-open off.
   store.set('prodigy.home.onLaunch', '0');
   assert.equal(openHomeAtLaunch(nothing, 'D:/Other', read), false);
+});
+
+test('the calendar, people and follow-ups are shaped for Home', () => {
+  const events: BriefEvent[] = [
+    { when: 'Today', time: '09:00 to 09:30', title: 'Standup' },
+    { when: 'Tomorrow', time: 'All day', title: 'Conference' },
+    { when: 'Today', time: '15:00', title: 'Dentist' },
+  ];
+  assert.deepEqual(
+    calendarDays(events).map((d) => [d.when, d.events.map((e) => e.title)]),
+    [['Today', ['Standup', 'Dentist']], ['Tomorrow', ['Conference']]],
+  );
+  assert.deepEqual(calendarDays([events[1]]).map((d) => d.when), ['Tomorrow']);
+  assert.deepEqual(calendarDays(undefined), []);
+
+  const person = (name: string, you_owe: number, they_owe: number, past_date = 0): PersonSummary => ({ name, you_owe, they_owe, past_date });
+  const people = [person('Jonas', 1, 1, 1), person('Carla', 0, 0), ...Array.from({ length: 8 }, (_, i) => person(`P${i}`, 1, 0))];
+  const shown = peopleOnHome(people);
+  assert.equal(shown.length, HOME_PEOPLE);
+  assert.equal(shown.some((p) => p.name === 'Carla'), false, 'someone with nothing open is not listed');
+  assert.deepEqual(personCounts(people[0]), [
+    { key: 'home.peopleYouOwe', n: 1 },
+    { key: 'home.peopleTheyOwe', n: 1 },
+    { key: 'home.peoplePast', n: 1 },
+  ]);
+  assert.deepEqual(personCounts(person('Ben', 0, 2)), [{ key: 'home.peopleTheyOwe', n: 2 }]);
+
+  // No answer sends anything: the user sent it, the other person did it, or not now.
+  assert.deepEqual([...FOLLOW_UP_ANSWERS], ['sent', 'done', 'later']);
+
+  for (const good of ['https://calendar.example.com/private/abc/basic.ics', ' webcal://p01-calendars.example.com/published/x ', 'http://127.0.0.1:8123/test.ics']) {
+    assert.equal(looksLikeFeedAddress(good), true, good);
+  }
+  for (const bad of ['', 'calendar', 'http://calendar.example.com/a.ics', 'https://calendar.example.com', 'https://a.example/x y.ics', 'file:///C:/a.ics']) {
+    assert.equal(looksLikeFeedAddress(bad), false, bad);
+  }
 });

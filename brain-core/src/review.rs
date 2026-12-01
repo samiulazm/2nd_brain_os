@@ -94,12 +94,12 @@ fn day_of(o: &MemoryObject, key: &str) -> Option<i64> {
 }
 
 /// The day an object was recorded: `created`, else the file's last change.
-fn created(o: &MemoryObject) -> i64 {
+pub(crate) fn created(o: &MemoryObject) -> i64 {
     day_of(o, "created").unwrap_or((o.mtime / 86_400) as i64)
 }
 
 /// The day an object last changed: `updated`, else `created`, else the file.
-fn changed(o: &MemoryObject) -> i64 {
+pub(crate) fn changed(o: &MemoryObject) -> i64 {
     day_of(o, "updated").unwrap_or_else(|| created(o))
 }
 
@@ -110,7 +110,7 @@ fn links_goal(o: &MemoryObject, goal: &MemoryObject) -> bool {
     })
 }
 
-fn plural(n: i64, one: &str, many: &str) -> String {
+pub(crate) fn plural(n: i64, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
@@ -378,7 +378,7 @@ pub fn weekly_review(workspace: &Path, today: i64, now_secs: i64) -> WeeklyRevie
     }
 }
 
-fn stem(path: &str) -> &str {
+pub(crate) fn stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.strip_suffix(".md").unwrap_or(name)
 }

@@ -848,7 +848,7 @@ pub fn slugify(s: &str) -> String {
 
 /// A double-quoted YAML scalar. JSON string syntax is valid YAML, which gets
 /// us correct escaping of quotes, colons and newlines for free.
-fn yaml_str(s: &str) -> String {
+pub(crate) fn yaml_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
@@ -864,7 +864,7 @@ fn unique_path(dir: &Path, slug: &str) -> PathBuf {
         .expect("an unused file name exists")
 }
 
-fn write_new(workspace: &Path, dir: &str, slug: &str, content: &str) -> Result<String, String> {
+pub(crate) fn write_new(workspace: &Path, dir: &str, slug: &str, content: &str) -> Result<String, String> {
     let ws = workspace
         .canonicalize()
         .map_err(|e| format!("workspace not accessible: {e}"))?;
@@ -931,6 +931,10 @@ pub struct Created {
     /// when no quote was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_verified: Option<bool>,
+    /// The note made for a person this commitment names for the first
+    /// time (`brain/people/...`). Absent when they already had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_note: Option<String>,
 }
 
 /// A name as a wikilink. A file path loses its Markdown extension, because
@@ -1143,7 +1147,7 @@ fn reject_refiled(
 
 /// Front-matter lines for a note an agent run filed: which run, and that
 /// the user has not confirmed it yet. Briefs label such items "inferred".
-fn push_origin(fm: &mut String, origin: Option<&str>) {
+pub(crate) fn push_origin(fm: &mut String, origin: Option<&str>) {
     if let Some(run) = origin.map(str::trim).filter(|r| !r.is_empty()) {
         fm.push_str(&format!("origin: {}\nconfirmed: false\n", yaml_str(run)));
     }
@@ -1223,7 +1227,12 @@ fn create_commitment_inner(workspace: &Path, c: &NewCommitment, trusted: bool) -
         body.push_str(&format!("\n{n}\n"));
     }
     let path = write_new(workspace, &format!("{BRAIN_DIR}/commitments"), &slugify(title), &body)?;
-    Ok(Created { path, source_verified })
+    // A person named for the first time gets a note of their own. Failing
+    // to make it never fails the commitment.
+    let person_note = c
+        .person
+        .and_then(|p| crate::people::ensure_person(workspace, p, c.origin).ok().flatten());
+    Ok(Created { path, source_verified, person_note })
 }
 
 pub struct NewOpportunity<'a> {
@@ -1312,7 +1321,7 @@ fn create_opportunity_inner(workspace: &Path, o: &NewOpportunity, trusted: bool)
         body.push_str(&format!("\n> {q}\n"));
     }
     let path = write_new(workspace, &format!("{BRAIN_DIR}/opportunities"), &slugify(title), &body)?;
-    Ok(Created { path, source_verified })
+    Ok(Created { path, source_verified, person_note: None })
 }
 
 // ---------------------------------------------------------------------------
@@ -1830,7 +1839,7 @@ pub fn create_goal(workspace: &Path, g: &NewGoal) -> Result<Created, String> {
         body.push_str(&format!("\n{w}\n"));
     }
     let path = write_new(workspace, &format!("{BRAIN_DIR}/goals"), &slugify(title), &body)?;
-    Ok(Created { path, source_verified: None })
+    Ok(Created { path, source_verified: None, person_note: None })
 }
 
 /// Save what the user said they keep losing track of, as a plain note of
