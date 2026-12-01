@@ -42,7 +42,7 @@ use super::agent_run::{self, RecipeMeta, RunHandle, RunMeta, RunStatus, TokenCou
 use super::agent_tools;
 use super::agent_zone;
 use super::ai_proxy::{
-    self, resolve_provider, run_chat_anthropic_loop, run_chat_ollama, run_chat_openai_loop,
+    self, resolve_provider, run_chat_anthropic_loop, run_chat_openai_loop,
     ChatMessage, ChatRequest,
 };
 use super::recipes::{
@@ -1536,15 +1536,10 @@ async fn run_recipe_chat_loop(
             .await
         }
         "ollama" => {
-            // Ollama path doesn't support tool-use today (see ai_proxy
-            // comment) — degrades to a streaming text-only chat. Recipes
-            // that need writes against Ollama will end up with status=ok
-            // and zero commits. Surface this in run.md so the user sees
-            // why nothing was committed.
-            let _ = handle.append_markdown(
-                "> note: ollama path is text-only — tool calls are not dispatched.\n\n",
-            );
-            run_chat_ollama(app, &request_id, &req, cancel.clone()).await
+            // A local model gets the same tool loop as a cloud one when it
+            // can use tools; one that cannot answers in plain text, and the
+            // trace says so.
+            ai_proxy::run_chat_ollama_with_tools(app, &request_id, &req, cancel.clone(), Some(Arc::clone(&handle))).await
         }
         other => Err(format!("unknown api_format: {other}")),
     };

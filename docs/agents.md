@@ -272,6 +272,13 @@ model: qwen2.5-7b-instruct-q4_k_m       # whatever your server lists at /v1/mode
 
 See `cookbook/04-cjk-proofread.yml` for the local-first pattern.
 
+**Tools on a local model.** A recipe with `provider: ollama` and a `tools:` list runs through the
+same tool loop as a cloud model: the app talks to Ollama's OpenAI-style address, which carries tool
+calls. So the commitment catcher can run with nothing leaving the computer, given a local model
+that supports tools. A model that does not gets the plain chat instead; the run's trace says "cannot
+use tools", and the model is not asked again in that session. Recipes with no tools (the brief, the
+weekly review, the follow-up drafts) run on any local model.
+
 ### Tag-driven workflows
 
 `trigger: on-tag-add` + `tag: meeting` lets you tag a freshly-typed meeting note `#meeting` and

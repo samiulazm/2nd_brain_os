@@ -1187,7 +1187,7 @@ pub async fn ai_chat(app: AppHandle, request: ChatRequest) -> Result<String, Str
                 .await
             }
             "ollama" => {
-                run_chat_ollama(&app_clone, &id_for_task, &request, cancel.clone()).await
+                run_chat_ollama_with_tools(&app_clone, &id_for_task, &request, cancel.clone(), run_handle.clone()).await
             }
             other => Err(format!("unknown api_format: {other}")),
         };
@@ -1840,6 +1840,58 @@ async fn run_ollama(
         }
     }
     Ok(full)
+}
+
+/// Local models that answered "I cannot use tools", so they are not asked
+/// again in this session.
+static OLLAMA_NO_TOOLS: Lazy<Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Does this error say the model has no tool support (as opposed to the
+/// server being down, or the request being wrong in some other way)?
+fn tools_unsupported(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("does not support tools") || (e.contains("400") && e.contains("tool") && e.contains("support"))
+}
+
+/// A local model through Ollama, with tools when it can use them.
+///
+/// Ollama's own chat address was used without tools, so an agent that has
+/// to read a note or file a commitment could not run on a local model.
+/// Ollama also serves the OpenAI-style address (`/v1`), which carries tool
+/// calls, so a request that has tools to offer goes there and runs through
+/// the same tool loop as a cloud model: same limits, same fence, same
+/// record. A model that cannot use tools gets the plain chat, and the run
+/// says so.
+pub async fn run_chat_ollama_with_tools(
+    app: &AppHandle,
+    request_id: &str,
+    req: &ChatRequest,
+    cancel: Arc<AtomicBool>,
+    run_handle: Option<Arc<RunHandle>>,
+) -> Result<(String, u64, u64), String> {
+    let known_without = OLLAMA_NO_TOOLS.lock().map(|s| s.contains(&req.model)).unwrap_or(false);
+    if known_without || permitted_tool_names(req).is_empty() {
+        return run_chat_ollama(app, request_id, req, cancel).await;
+    }
+    let mut via = req.clone();
+    via.base_url = Some(format!("{}/v1", ollama_addr::base_url(req.base_url.as_deref())));
+    match run_chat_openai_loop(app, request_id, &via, "", cancel.clone(), run_handle.clone()).await {
+        Err(e) if tools_unsupported(&e) => {
+            if let Ok(mut set) = OLLAMA_NO_TOOLS.lock() {
+                set.insert(req.model.clone());
+            }
+            if let Some(rh) = &run_handle {
+                let _ = rh.append_trace(TraceStep {
+                    kind: "note".to_string(),
+                    text: Some(format!("the local model {} cannot use tools; it answered without them", req.model)),
+                    ..Default::default()
+                });
+            }
+            run_chat_ollama(app, request_id, req, cancel).await
+        }
+        other => other,
+    }
 }
 
 pub async fn run_chat_ollama(
@@ -3166,6 +3218,27 @@ fn find_event_boundary(buf: &str) -> Option<usize> {
 #[cfg(test)]
 #[path = "ai_proxy_minimax_tests.rs"]
 mod minimax_tests;
+
+#[cfg(test)]
+mod ollama_tools_tests {
+    #[test]
+    fn only_a_missing_tool_ability_falls_back_to_plain_chat() {
+        for yes in [
+            "openai 400 Bad Request: {\"error\":{\"message\":\"registry.ollama.ai/library/gemma:2b does not support tools\"}}",
+            "HTTP 400: this model does not support tool calling",
+        ] {
+            assert!(super::tools_unsupported(yes), "{yes}");
+        }
+        for no in [
+            "ollama request failed: connection refused",
+            "openai 404 Not Found: model 'x' not found",
+            "openai 400 Bad Request: invalid tool schema for read_note",
+            "cancelled",
+        ] {
+            assert!(!super::tools_unsupported(no), "{no}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
