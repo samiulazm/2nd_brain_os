@@ -26,10 +26,10 @@ From then on, a note you add or change is read within a minute or two, and a bri
 Mem stops on 15 January 2027 (notes are read-only from 18 December 2026). Its export is a folder of Markdown files, which is what Prodigy Brain reads.
 
 1. In Mem: Settings, Exports, My Computer. You get a ZIP file.
-2. Unzip it into a new folder, outside  if Windows blocks writing there.
+2. Unzip it into a new folder, outside `Documents` if Windows blocks writing there.
 3. Open that folder in Prodigy Brain and follow the steps above.
 
-The export has a  folder (one file per note), a  folder of index pages that only list links, an  folder and an . The first read skips pages that are only links, so the collection pages cost nothing. Read the export report: Mem says some attachments or transcripts can be missing from a finished export.
+The export has a `notes/` folder (one file per note), a `collections/` folder of index pages that only list links, an `attachments/` folder and an `export-report.md`. The first read skips pages that are only links, so the collection pages cost nothing. Read the export report: Mem says some attachments or transcripts can be missing from a finished export.
 
 ## What each part is for
 
