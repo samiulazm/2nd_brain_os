@@ -30,11 +30,25 @@ export function longDate(iso) {
   return `${d} ${MONTHS[m - 1]} ${y}`;
 }
 
-/** Replace every {{day±N:iso|long}} in a text. */
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** 2026-12-04 -> "Friday". */
+export function weekdayName(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+}
+
+/**
+ * Replace every {{day±N:style}} in a text. Styles: `iso` (2026-12-04),
+ * `long` (4 December 2026), `weekday` (Friday), `monthday` (4 December).
+ */
 export function renderDates(text, today) {
-  return String(text).replace(/\{\{day([+-]\d+)?:(iso|long)\}\}/g, (_, n, style) => {
+  return String(text).replace(/\{\{day([+-]\d+)?:(iso|long|weekday|monthday)\}\}/g, (_, n, style) => {
     const iso = dayOffset(today, Number(n ?? 0));
-    return style === 'iso' ? iso : longDate(iso);
+    if (style === 'iso') return iso;
+    if (style === 'weekday') return weekdayName(iso);
+    const long = longDate(iso);
+    return style === 'monthday' ? long.replace(/ \d{4}$/, '') : long;
   });
 }
 

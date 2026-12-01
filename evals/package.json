@@ -6,7 +6,8 @@
   "scripts": {
     "commitments": "node run-commitments.mjs",
     "opportunities": "node run-opportunities.mjs",
-    "test": "node --test lib/score.test.mjs lib/score-opportunities.test.mjs"
+    "suite": "node run-suite.mjs --app",
+    "test": "node --test lib/score.test.mjs lib/score-opportunities.test.mjs lib/suite.test.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0"

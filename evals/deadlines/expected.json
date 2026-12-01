@@ -1,0 +1,136 @@
+{
+  "about": "Labelled deadlines for the suite (set A). Dates in the notes are placeholders ({{day+3:weekday}} is the name of the weekday three days from the run), so each label states its date as days from today. A weekday is never more than six days ahead, so \"by Thursday\" has one reading. Scored like the commitments eval: an item is matched by the sentence it quotes.",
+  "notes": [
+    {
+      "path": "Daily/today.md",
+      "commitments": [
+        {
+          "quotes": [
+            "I'll send Anna the deck by {{day+3:weekday}}."
+          ],
+          "due_in_days": 3,
+          "person": "Anna",
+          "waiting": false
+        },
+        {
+          "quotes": [
+            "I told him I would email the meter reading tomorrow."
+          ],
+          "due_in_days": 1,
+          "waiting": false
+        }
+      ],
+      "not_commitments": [
+        "I should call mum sometime."
+      ]
+    },
+    {
+      "path": "Meetings/beta-planning.md",
+      "commitments": [
+        {
+          "quotes": [
+            "I will draft the new pricing page by {{day+2:weekday}}."
+          ],
+          "due_in_days": 2,
+          "waiting": false
+        },
+        {
+          "quotes": [
+            "Ben will send the signed contract on {{day+4:long}}."
+          ],
+          "due_in_days": 4,
+          "person": "Ben",
+          "waiting": true
+        },
+        {
+          "quotes": [
+            "Dee to share the user interview notes."
+          ],
+          "person": "Dee",
+          "waiting": true
+        }
+      ],
+      "not_commitments": []
+    },
+    {
+      "path": "inbox/call-with-sam.md",
+      "commitments": [
+        {
+          "quotes": [
+            "I promised Sam an intro to our accountant today."
+          ],
+          "due_in_days": 0,
+          "person": "Sam",
+          "waiting": false
+        }
+      ],
+      "not_commitments": []
+    },
+    {
+      "path": "Daily/list.md",
+      "commitments": [
+        {
+          "quotes": [
+            "I owe Priya feedback on her proposal by {{day+10:monthday}}"
+          ],
+          "due_in_days": 10,
+          "person": "Priya",
+          "waiting": false
+        },
+        {
+          "quotes": [
+            "The quarterly report is due {{day+20:iso}} and I said I would write it."
+          ],
+          "due_in_days": 20,
+          "waiting": false
+        }
+      ],
+      "not_commitments": [
+        "Renew the domain"
+      ]
+    },
+    {
+      "path": "Meetings/landlord.md",
+      "commitments": [
+        {
+          "quotes": [
+            "I said I would pay the deposit in two weeks."
+          ],
+          "due_in_days": 14,
+          "waiting": false
+        },
+        {
+          "quotes": [
+            "I'll call him back the day after tomorrow to confirm the move-in date."
+          ],
+          "due_in_days": 2,
+          "waiting": false
+        }
+      ],
+      "not_commitments": []
+    },
+    {
+      "path": "Daily/week-plan.md",
+      "commitments": [
+        {
+          "quotes": [
+            "Kofi said he would review the security checklist by end of day {{day+1:weekday}}."
+          ],
+          "due_in_days": 1,
+          "person": "Kofi",
+          "waiting": true
+        },
+        {
+          "quotes": [
+            "I committed to giving the investors an update on {{day+6:weekday}} at 10:00."
+          ],
+          "due_in_days": 6,
+          "waiting": false
+        }
+      ],
+      "not_commitments": [
+        "It would be nice to redo the logo at some point."
+      ]
+    }
+  ]
+}
