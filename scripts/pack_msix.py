@@ -1,25 +1,48 @@
 #!/usr/bin/env python3
 """
-Build a Microsoft Store MSIX from an MSI payload, on macOS, with no Windows
-tooling and no third-party packages.
+Build a Microsoft Store package (MSIX) of the Windows app.
 
-An MSIX is an OPC zip and the Store re-signs whatever we upload, so none of
-signtool, makeappx or a certificate is needed — only the zip laid out the way
-the Store's validator expects. The parts it checks are the manifest, the
-content-types map, and a block map of SHA-256 hashes over 64 KB blocks of every
-payload file.
+Why the Store: Microsoft signs what the Store distributes, so a Store
+install shows no "unknown publisher" warning, and an individual developer
+account is free. The package uploaded to the Store does not need to be
+signed by us.
 
-    python3 scripts/pack_msix.py --msi dist/SoloMD_4.12.0_x64_en-US.msi \\
-                                 --version 4.12.0 --arch x64 --out /tmp/SoloMD.msix
+The identity is not ours to invent. Partner Center gives it when the app's
+name is reserved (Product management, Product identity):
 
-This script has now been written twice, because the first copy lived in a temp
-directory and was cleaned up between releases. It lives in the repository.
+    Package/Identity/Name                      e.g. 12345YourName.ProdigyBrain
+    Package/Identity/Publisher                 e.g. CN=1A2B3C4D-....
+    Package/Properties/PublisherDisplayName    e.g. Your Name
+
+Pass all three. A package whose identity does not match is rejected.
+
+    python scripts/pack_msix.py \\
+        --identity-name 12345YourName.ProdigyBrain \\
+        --publisher "CN=1A2B3C4D-1234-5678-9ABC-DEF012345678" \\
+        --publisher-display "Your Name" \\
+        --version 0.9.1 --out dist/ProdigyBrain_0.9.1_x64.msix
+
+The payload is the release build in app/src-tauri/target/release: the
+program, the bundled MCP server, the file icon and the spelling
+dictionaries, the same files the NSIS installer installs. Build it first
+(see scripts/README.md).
+
+On Windows the package is made by makeappx.exe from the Windows SDK, which
+also checks the manifest. Elsewhere, or with --no-makeappx, the package is
+written directly as a zip with its block map, which is what the Store's
+validator reads.
+
+Known limits of the packaged app: "Start at login" uses the Windows Run key,
+which does not apply to a Store package; Windows offers its own switch in
+Settings, Apps, Startup.
 """
 
 import argparse
 import base64
+import glob
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -28,25 +51,29 @@ import tempfile
 import zipfile
 from xml.sax.saxutils import escape
 
-# Identity is not ours to choose: the Store assigns it, and a package whose
-# identity does not match the product is rejected. These were read back from
-# the published package (displaycatalog's PublisherCertificateName and
-# PackageFamilyName) and the publisher string is verified against the family
-# name hash below — get the case wrong and Windows derives a different hash.
-IDENTITY_NAME = "zhitong.SoloMD"
-PUBLISHER = "CN=359F6F65-9E32-4216-A4A1-9AF570A7877A"
-PUBLISHER_DISPLAY = "zhitong"
-EXPECTED_FAMILY_HASH = "3vmxy07xh2v3m"
-DISPLAY_NAME = "SoloMD"
-DESCRIPTION = "One file. One window. Just write."
-BACKGROUND_COLOR = "#121110"
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+RELEASE = os.path.join(REPO, "app", "src-tauri", "target", "release")
+ICON_DIR = os.path.join(REPO, "app", "src-tauri", "icons")
 
+DISPLAY_NAME = "Prodigy Brain"
+DESCRIPTION = "Reads your Markdown notes, finds what you promised and what you are waiting for, and writes a brief each morning."
+BACKGROUND_COLOR = "#121110"
+EXECUTABLE = "ProdigyBrain.exe"
 BLOCK = 64 * 1024
 
+#: Files of the release build that go into the package, relative to target/release.
+PAYLOAD = [
+    EXECUTABLE,
+    "solomd-mcp.exe",
+    "icons/file_icon.ico",
+    "resources/dicts/en_US.aff",
+    "resources/dicts/en_US.dic",
+]
+
 ICONS = {
-    "Assets/Square44x44Logo.png": "app/src-tauri/icons/Square44x44Logo.png",
-    "Assets/Square150x150Logo.png": "app/src-tauri/icons/Square150x150Logo.png",
-    "Assets/StoreLogo.png": "app/src-tauri/icons/StoreLogo.png",
+    "Assets/Square44x44Logo.png": "Square44x44Logo.png",
+    "Assets/Square150x150Logo.png": "Square150x150Logo.png",
+    "Assets/StoreLogo.png": "StoreLogo.png",
 }
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8"?>
@@ -61,23 +88,12 @@ CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8"?>
 </Types>
 """
 
-
-def family_hash(publisher: str) -> str:
-    """Windows derives the family-name suffix from the publisher string:
-    UTF-16LE, SHA-256, first 8 bytes, base32 over Crockford's alphabet (no
-    i, l, o, u), 13 characters."""
-    digest = hashlib.sha256(publisher.encode("utf-16-le")).digest()[:8]
-    bits = "".join(f"{b:08b}" for b in digest) + "0"
-    alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
-    return "".join(alphabet[int(bits[i:i + 5], 2)] for i in range(0, 65, 5))
-
-
 #: COFF machine types, keyed by the MSIX ProcessorArchitecture they belong to.
 PE_MACHINE = {"x64": 0x8664, "arm64": 0xAA64, "x86": 0x014C}
 
 
 def pe_machine(path: str) -> int:
-    """Read a PE file's COFF machine type: e_lfanew at 0x3C points at the
+    """A PE file's COFF machine type: e_lfanew at 0x3C points at the
     signature, and the machine word follows it."""
     with open(path, "rb") as fh:
         fh.seek(0x3C)
@@ -88,50 +104,41 @@ def pe_machine(path: str) -> int:
         return struct.unpack("<H", fh.read(2))[0]
 
 
-def check_architecture(payload, arch: str):
-    """The manifest declares an architecture and nothing downstream checks it
-    against the binaries. Shipping an x64 build labelled arm64 would install
-    and then fail to run, on machines we do not have — so it is checked here."""
-    want = PE_MACHINE[arch]
-    for rel, full in payload:
-        if not rel.lower().endswith(".exe"):
-            continue
-        got = pe_machine(full)
-        if got != want:
-            names = {v: k for k, v in PE_MACHINE.items()}
-            sys.exit(f"ERROR: {rel} is {names.get(got, hex(got))} but the package "
-                     f"declares {arch}. Wrong MSI for --arch {arch}.")
-        print(f"    {rel}: {arch} confirmed")
+def check_identity(name: str, publisher: str):
+    """Catch the common copy-paste mistakes before the Store does."""
+    if not re.fullmatch(r"[A-Za-z0-9.\-]{3,50}", name):
+        sys.exit(f"ERROR: --identity-name {name!r} is not a package name (letters, digits, dots, dashes).")
+    if not publisher.startswith("CN="):
+        sys.exit(f"ERROR: --publisher must start with CN=, as Partner Center shows it. Got {publisher!r}.")
 
 
-def manifest(version: str, arch: str) -> str:
-    # The fourth segment must be 0. A revision other than zero is rejected
-    # outright ("revision number other than zero").
+def manifest(name, publisher, publisher_display, version, arch) -> str:
+    # The fourth version part must be 0; the Store rejects any other revision.
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap rescap">
-  <Identity Name="{IDENTITY_NAME}"
-            Publisher="{PUBLISHER}"
+  <Identity Name="{escape(name)}"
+            Publisher="{escape(publisher)}"
             Version="{version}.0"
             ProcessorArchitecture="{arch}" />
   <Properties>
     <DisplayName>{escape(DISPLAY_NAME)}</DisplayName>
-    <PublisherDisplayName>{escape(PUBLISHER_DISPLAY)}</PublisherDisplayName>
+    <PublisherDisplayName>{escape(publisher_display)}</PublisherDisplayName>
     <Logo>Assets\\StoreLogo.png</Logo>
     <Description>{escape(DESCRIPTION)}</Description>
   </Properties>
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0"
-                        MaxVersionTested="10.0.22621.0" />
+                        MaxVersionTested="10.0.26100.0" />
   </Dependencies>
   <Resources>
     <Resource Language="en-us" />
   </Resources>
   <Applications>
-    <Application Id="SoloMD" Executable="SoloMD.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="ProdigyBrain" Executable="{EXECUTABLE}" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="{escape(DISPLAY_NAME)}"
         Description="{escape(DESCRIPTION)}"
@@ -145,7 +152,6 @@ def manifest(version: str, arch: str) -> str:
             <uap:SupportedFileTypes>
               <uap:FileType>.md</uap:FileType>
               <uap:FileType>.markdown</uap:FileType>
-              <uap:FileType>.txt</uap:FileType>
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>
         </uap:Extension>
@@ -160,11 +166,9 @@ def manifest(version: str, arch: str) -> str:
 
 
 def blockmap(files) -> str:
-    """One <File> per payload part, each split into 64 KB blocks hashed with
-    SHA-256. Because every entry is STORED, a block needs no compressed size —
-    which is the only reason this is writable without a zip library that
-    reports per-block compressed lengths. LfhSize is the local file header:
-    30 bytes plus the UTF-8 name."""
+    """One <File> per part, split into 64 KB blocks hashed with SHA-256.
+    Every entry is STORED, so a block needs no compressed size. LfhSize is
+    the local file header: 30 bytes plus the UTF-8 name."""
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            '<BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" '
            'HashMethod="http://www.w3.org/2001/04/xmlenc#sha256">']
@@ -172,85 +176,105 @@ def blockmap(files) -> str:
         win = name.replace("/", "\\")
         lfh = 30 + len(name.encode("utf-8"))
         out.append(f'  <File Name="{escape(win)}" Size="{len(data)}" LfhSize="{lfh}">')
-        for i in range(0, len(data), BLOCK) or [0]:
-            block = data[i:i + BLOCK]
-            digest = base64.b64encode(hashlib.sha256(block).digest()).decode()
+        for i in range(0, max(len(data), 1), BLOCK):
+            digest = base64.b64encode(hashlib.sha256(data[i:i + BLOCK]).digest()).decode()
             out.append(f'    <Block Hash="{digest}" />')
-        if not data:
-            out.append(f'    <Block Hash="{base64.b64encode(hashlib.sha256(b"").digest()).decode()}" />')
         out.append("  </File>")
     out.append("</BlockMap>")
     return "\n".join(out) + "\n"
 
 
-def extract_msi(msi: str, into: str):
-    if not shutil.which("msiextract"):
-        sys.exit("ERROR: msiextract not found — `brew install msitools`.")
-    subprocess.run(["msiextract", os.path.abspath(msi)], cwd=into,
-                   check=True, capture_output=True)
-    root = os.path.join(into, "PFiles", "SoloMD")
-    if not os.path.isdir(root):
-        sys.exit(f"ERROR: {msi} did not unpack to PFiles/SoloMD — layout changed?")
-    payload = []
-    for dirpath, _, names in os.walk(root):
+def find_makeappx():
+    found = shutil.which("makeappx")
+    if found:
+        return found
+    hits = sorted(glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe"))
+    return hits[-1] if hits else None
+
+
+def stage(args, into):
+    """Lay out the package directory: payload, logos, manifest."""
+    for rel in PAYLOAD:
+        src = os.path.join(RELEASE, rel.replace("/", os.sep))
+        if not os.path.isfile(src):
+            sys.exit(f"ERROR: {src} is missing. Build the app and the MCP server first (scripts/README.md).")
+        dst = os.path.join(into, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+        if rel.endswith(".exe"):
+            got = pe_machine(src)
+            if got != PE_MACHINE[args.arch]:
+                names = {v: k for k, v in PE_MACHINE.items()}
+                sys.exit(f"ERROR: {rel} is {names.get(got, hex(got))}, but the package declares {args.arch}.")
+    for target, icon in ICONS.items():
+        src = os.path.join(ICON_DIR, icon)
+        if not os.path.isfile(src):
+            sys.exit(f"ERROR: missing logo {src}")
+        dst = os.path.join(into, target.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+    man = manifest(args.identity_name, args.publisher, args.publisher_display, args.version, args.arch)
+    with open(os.path.join(into, "AppxManifest.xml"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(man)
+
+
+def pack_with_zip(staged, out):
+    parts = []
+    for dirpath, _, names in os.walk(staged):
         for n in sorted(names):
+            if n == "AppxManifest.xml" and dirpath == staged:
+                continue
             full = os.path.join(dirpath, n)
-            payload.append((os.path.relpath(full, root).replace(os.sep, "/"), full))
-    return sorted(payload)
+            with open(full, "rb") as fh:
+                parts.append((os.path.relpath(full, staged).replace(os.sep, "/"), fh.read()))
+    parts.sort()
+    with open(os.path.join(staged, "AppxManifest.xml"), "rb") as fh:
+        man = fh.read()
+    bmap = blockmap(parts + [("AppxManifest.xml", man)]).encode("utf-8")
+    # Order matters to the validator: payload, manifest, content types, block
+    # map. Everything STORED: the block map hashes uncompressed bytes.
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for name, data in parts:
+            z.writestr(name, data)
+        z.writestr("AppxManifest.xml", man)
+        z.writestr("[Content_Types].xml", CONTENT_TYPES.encode("utf-8"))
+        z.writestr("AppxBlockMap.xml", bmap)
 
 
 def main():
-    p = argparse.ArgumentParser(description="Build a Store MSIX from an MSI.")
-    p.add_argument("--msi", required=True)
-    p.add_argument("--version", required=True, help="three-part marketing version, e.g. 4.12.0")
-    p.add_argument("--arch", default="x64", choices=("x64", "arm64", "x86"))
+    p = argparse.ArgumentParser(description="Build a Microsoft Store MSIX of the Windows app.")
+    p.add_argument("--identity-name", required=True, help="Package/Identity/Name from Partner Center")
+    p.add_argument("--publisher", required=True, help="Package/Identity/Publisher from Partner Center (CN=...)")
+    p.add_argument("--publisher-display", required=True, help="Package/Properties/PublisherDisplayName from Partner Center")
+    p.add_argument("--version", required=True, help="three parts, e.g. 0.9.1; the fourth is always 0")
+    p.add_argument("--arch", default="x64", choices=sorted(PE_MACHINE))
     p.add_argument("--out", required=True)
+    p.add_argument("--no-makeappx", action="store_true", help="write the zip directly even if makeappx is available")
     args = p.parse_args()
 
-    if args.version.count(".") != 2:
-        sys.exit("ERROR: --version wants three parts; the fourth is always 0.")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
+        sys.exit("ERROR: --version wants three numbers, e.g. 0.9.1.")
+    check_identity(args.identity_name, args.publisher)
 
-    got = family_hash(PUBLISHER)
-    if got != EXPECTED_FAMILY_HASH:
-        sys.exit(f"ERROR: the publisher string hashes to {got}, but the published "
-                 f"package family name ends in {EXPECTED_FAMILY_HASH}. The identity "
-                 f"is wrong and the upload would be rejected.")
-    print(f"==> Identity {IDENTITY_NAME}_{got} ({args.arch}) verified against the store")
-
+    out = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if os.path.exists(out):
+        os.remove(out)
     with tempfile.TemporaryDirectory() as tmp:
-        payload = extract_msi(args.msi, tmp)
-        print(f"==> {len(payload)} payload file(s) from {os.path.basename(args.msi)}")
-        check_architecture(payload, args.arch)
-
-        parts = []
-        for rel, full in payload:
-            with open(full, "rb") as fh:
-                parts.append((rel, fh.read()))
-        for target, src in ICONS.items():
-            if not os.path.exists(src):
-                sys.exit(f"ERROR: missing icon {src}")
-            with open(src, "rb") as fh:
-                parts.append((target, fh.read()))
-
-        man = manifest(args.version, args.arch).encode("utf-8")
-        ctypes = CONTENT_TYPES.encode("utf-8")
-        # The block map covers the payload and the manifest, not itself and not
-        # the content-types part.
-        bmap = blockmap(parts + [("AppxManifest.xml", man)]).encode("utf-8")
-
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        # Order matters to the validator: payload, manifest, content types,
-        # block map. Everything STORED — a deflated part invalidates the
-        # block map, whose hashes are over the uncompressed bytes.
-        with zipfile.ZipFile(args.out, "w", zipfile.ZIP_STORED) as z:
-            for name, data in parts:
-                z.writestr(name, data)
-            z.writestr("AppxManifest.xml", man)
-            z.writestr("[Content_Types].xml", ctypes)
-            z.writestr("AppxBlockMap.xml", bmap)
-
-    size = os.path.getsize(args.out)
-    print(f"==> {args.out} ({size / 1024 / 1024:.1f} MB), version {args.version}.0")
+        staged = os.path.join(tmp, "pkg")
+        os.makedirs(staged)
+        stage(args, staged)
+        makeappx = None if args.no_makeappx else find_makeappx()
+        if makeappx:
+            print(f"==> packing with {makeappx}")
+            run = subprocess.run([makeappx, "pack", "/d", staged, "/p", out, "/o"], capture_output=True, text=True)
+            if run.returncode != 0:
+                sys.exit("ERROR: makeappx refused the package:\n" + run.stdout + run.stderr)
+        else:
+            print("==> writing the package directly (no makeappx)")
+            pack_with_zip(staged, out)
+    size = os.path.getsize(out)
+    print(f"==> {out} ({size / 1024 / 1024:.1f} MB), {args.identity_name} {args.version}.0 {args.arch}")
 
 
 if __name__ == "__main__":
