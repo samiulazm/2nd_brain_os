@@ -212,7 +212,11 @@ async function setE(app, today, keep) {
   await app.invoke('recipes_list', { workspace: vault });
   const run = await app.runRecipe(vault, 'daily-brief');
   const file = path.join(vault, 'brain', 'briefs', `${today}.md`);
-  const reworded = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') : '';
+  // The saved note starts with the app's own header (ai_generated, model,
+  // date); that is not the model's text, so it is not scored.
+  const reworded = fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n').replace(/^---\n[\s\S]*?\n---\n+/, '')
+    : '';
   // With no model the app saves the brief as assembled; that is not a
   // reworded brief and says nothing about tone.
   const byModel = run.status === 'ok' && (run.tokens?.output ?? 0) > 0 && reworded.trim() !== String(assembled).trim();

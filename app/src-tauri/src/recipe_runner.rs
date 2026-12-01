@@ -1013,14 +1013,54 @@ struct RunOutput {
 /// content itself (the daily brief), that is saved instead, with one line
 /// saying so. The user gets a brief whether or not a model was reachable.
 /// Returns what was saved, or `None` when nothing was.
+/// The header of a saved agent note: who wrote it, machine-readably. A note
+/// a model wrote says `ai_generated: true` and which model; one the app
+/// assembled without a model says so too.
+fn output_header(agent: &str, model: Option<&str>, day: &str) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    match model {
+        Some(m) => format!(
+            "---\nai_generated: true\ngenerated_by: {}\nagent: {}\ncreated: {day}\n---\n\n",
+            q(m),
+            q(agent)
+        ),
+        None => format!(
+            "---\nai_generated: false\ngenerated_by: \"Prodigy Brain, assembled from your notes without a model\"\nagent: {}\ncreated: {day}\n---\n\n",
+            q(agent)
+        ),
+    }
+}
+
+/// Text a model returned, without a front-matter block of its own (the
+/// app's header replaces it).
+fn without_front_matter(text: &str) -> &str {
+    let t = text.trim_start();
+    if let Some(rest) = t.strip_prefix("---\n").or_else(|| t.strip_prefix("---\r\n")) {
+        if let Some(end) = rest.find("\n---") {
+            return rest[end + 4..].trim_start_matches(['\r', '\n']);
+        }
+    }
+    t
+}
+
 fn save_output(
     workspace: &Path,
     out: &RunOutput,
     answer: &Result<String, String>,
     handle: &RunHandle,
+    agent: &str,
+    model: &str,
 ) -> Option<String> {
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
     let (content, what) = match answer {
-        Ok(text) if !text.trim().is_empty() => (format!("{}\n", text.trim_end()), "saved the answer"),
+        Ok(text) if !text.trim().is_empty() => (
+            format!(
+                "{}{}\n",
+                output_header(agent, Some(model), &day),
+                without_front_matter(text).trim_end()
+            ),
+            "saved the answer",
+        ),
         other => {
             let Some(fallback) = &out.fallback else {
                 return None;
@@ -1032,7 +1072,8 @@ fn save_output(
             };
             (
                 format!(
-                    "{}\n\n*Assembled from your notes without a model ({why}).*\n",
+                    "{}{}\n\n*Assembled from your notes without a model ({why}).*\n",
+                    output_header(agent, None, &day),
                     fallback.trim_end()
                 ),
                 "no answer from a model; saved what the app assembled from the notes",
@@ -1050,6 +1091,30 @@ fn save_output(
     };
     let _ = handle.append_step(serde_json::json!({ "kind": "note", "text": text }));
     written.ok().map(|_| content)
+}
+
+
+#[cfg(test)]
+mod ai_mark_tests {
+    use super::{output_header, without_front_matter};
+
+    #[test]
+    fn what_a_model_wrote_says_so_and_what_the_app_assembled_says_that() {
+        let by_model = output_header("Daily brief", Some("openai/gpt-5.6-sol"), "2026-12-02");
+        assert_eq!(
+            by_model,
+            "---\nai_generated: true\ngenerated_by: \"openai/gpt-5.6-sol\"\nagent: \"Daily brief\"\ncreated: 2026-12-02\n---\n\n"
+        );
+        let by_app = output_header("Weekly \"review\"", None, "2026-12-02");
+        assert!(by_app.starts_with("---\nai_generated: false\n") && by_app.contains("without a model"), "{by_app}");
+        assert!(by_app.contains("agent: \"Weekly \\\"review\\\"\""), "a name with quotes stays valid YAML: {by_app}");
+        let fm: serde_yaml::Value = serde_yaml::from_str(by_app.trim_start_matches("---\n").split("\n---").next().unwrap()).unwrap();
+        assert_eq!(fm["ai_generated"], serde_yaml::Value::Bool(false));
+
+        // A model's own front matter is replaced, not stacked.
+        assert_eq!(without_front_matter("---\ntitle: x\n---\n# Brief\n"), "# Brief\n");
+        assert_eq!(without_front_matter("\n# Brief\n---\nend"), "# Brief\n---\nend");
+    }
 }
 
 fn provider_for(recipe: &Recipe) -> String {
@@ -1602,7 +1667,14 @@ async fn run_recipe_chat_loop(
 
     if zone {
         if let Some(out) = output {
-            let saved = save_output(workspace, out, &chat_result_text, &handle);
+            let saved = save_output(
+                workspace,
+                out,
+                &chat_result_text,
+                &handle,
+                &recipe.name,
+                &format!("{canonical_provider}/{model}"),
+            );
             // A scheduled run wrote its note while the user was not
             // looking: say so. (A run the user started by hand needs no
             // announcement.) Quiet hours are respected by the presence loop.

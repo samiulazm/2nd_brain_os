@@ -1149,7 +1149,11 @@ fn reject_refiled(
 /// the user has not confirmed it yet. Briefs label such items "inferred".
 pub(crate) fn push_origin(fm: &mut String, origin: Option<&str>) {
     if let Some(run) = origin.map(str::trim).filter(|r| !r.is_empty()) {
-        fm.push_str(&format!("origin: {}\nconfirmed: false\n", yaml_str(run)));
+        // `ai_generated` is the machine-readable mark that a model, not the
+        // user, wrote this note (the EU AI Act's transparency rule asks for
+        // one). It stays when the user confirms the item: the words are
+        // still the model's.
+        fm.push_str(&format!("origin: {}\nconfirmed: false\nai_generated: true\n", yaml_str(run)));
     }
 }
 
