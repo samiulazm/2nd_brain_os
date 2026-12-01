@@ -114,6 +114,57 @@ pub fn is_candidate(rel: &str) -> bool {
     }
 }
 
+/// Does the note say anything in words, outside its front matter, headings
+/// and links? An index page that is only a list of links (a Mem
+/// "collection", a map of content) holds no promise, so reading it with a
+/// model is money for nothing. Two words of plain text are enough to count.
+pub fn has_prose(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
+    let mut body: &str = &text;
+    if let Some(rest) = body.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---") {
+            body = &rest[end + 4..];
+        }
+    }
+    let mut words = 0usize;
+    let mut in_fence = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.starts_with('#') {
+            continue;
+        }
+        // Take links out: [[wiki links]], [text](target), bare addresses.
+        let mut plain = String::new();
+        let mut rest = t;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("[[") {
+                rest = after.find("]]").map(|i| &after[i + 2..]).unwrap_or("");
+            } else if rest.starts_with('[') && rest.contains("](") {
+                let close = rest.find("](").unwrap_or(0);
+                let after = &rest[close + 2..];
+                rest = after.find(')').map(|i| &after[i + 1..]).unwrap_or("");
+            } else {
+                let ch = rest.chars().next().unwrap_or(' ');
+                plain.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        words += plain
+            .split_whitespace()
+            .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
+            .filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+            .count();
+        if words >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Empty, or nothing but whitespace (after an optional UTF-8 BOM). A brand
 /// new empty note is not worth a model call.
 pub fn is_blank(bytes: &[u8]) -> bool {
@@ -695,6 +746,38 @@ impl Ledger {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod prose_tests {
+    use super::has_prose;
+
+    #[test]
+    fn a_page_of_links_has_nothing_to_read() {
+        // A Mem collection index, a map of content, an empty template.
+        for empty in [
+            "# Work\n\n- [[Q4 planning]]\n- [[Call with Sam]]\n- [Budget](notes/budget.md)\n",
+            "---\ntitle: \"Index\"\ntags: [index]\n---\n\n## Projects\n\n* [[Launch the beta]]\n* [[Publish the guide]]\n",
+            "# Reading\n\nhttps://example.com/a\nhttps://example.com/b\n",
+            "# Daily template\n\n## Tasks\n\n## Notes\n",
+            "```\nsome code that says I will do it\n```\n",
+            "",
+        ] {
+            assert!(!has_prose(empty), "{empty:?}");
+        }
+        // Anything said in words is read, even short, even with links in it,
+        // in any script.
+        for real in [
+            "Pay rent",
+            "- [ ] Send [[Anna]] the deck by Friday",
+            "---\ntitle: x\n---\nI'll call the bank.\n",
+            "# Call\n\nTold [Ben](people/ben.md) I would review it.\n",
+            "আমি কাল রহিমকে রিপোর্টটা পাঠাবো।",
+            "\u{feff}Call the venue",
+        ] {
+            assert!(has_prose(real), "{real:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

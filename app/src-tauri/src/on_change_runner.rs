@@ -408,6 +408,15 @@ fn scan_candidates(vault: &Path) -> Vec<Candidate> {
                 return None;
             }
             let meta = e.metadata().ok()?;
+            // A page that is only links or headings has nothing to find.
+            // (Large notes are kept: the plan reports them as too large.)
+            if meta.len() < 256 * 1024 {
+                if let Ok(text) = std::fs::read_to_string(e.path()) {
+                    if !on_change::has_prose(&text) {
+                        return None;
+                    }
+                }
+            }
             let mtime = meta
                 .modified()
                 .ok()
