@@ -1,6 +1,8 @@
-# SoloMD Web Clipper
+# Prodigy Brain Web Clipper
 
-Send the page you're reading — or just your text selection — to your local SoloMD inbox over a 127.0.0.1 HTTP endpoint. Local-only: no remote servers, no telemetry, no accounts.
+This clipper comes from the SoloMD project (MIT) and is kept compatible with it: the capture endpoint and the message format are the same.
+
+Send the page you're reading — or just your text selection — to your local Prodigy Brain inbox over a 127.0.0.1 HTTP endpoint. Local-only: no remote servers, no telemetry, no accounts.
 
 Ships as a single codebase that builds two store-loadable artefacts:
 
@@ -15,12 +17,12 @@ Ships as a single codebase that builds two store-loadable artefacts:
 | Clip selection  | yes           | yes (selection)  | `Ctrl/Cmd+Shift+S` |
 | Save link       | yes           | yes (link)       | `Ctrl/Cmd+Shift+L` |
 
-Every action ends with a desktop notification — "Saved to SoloMD inbox: <title>" on success, a specific error string on failure (endpoint not running, wrong token, no workspace open, etc.).
+Every action ends with a desktop notification — "Saved to Prodigy Brain inbox: <title>" on success, a specific error string on failure (endpoint not running, wrong token, no workspace open, etc.).
 
-## How it talks to SoloMD
+## How it talks to Prodigy Brain
 
 - The desktop app exposes a token-gated `POST http://127.0.0.1:7777/capture` endpoint (see `app/src-tauri/src/capture_endpoint.rs`).
-- The clipper extracts the page's main content via [Mozilla Readability](https://github.com/mozilla/readability) and converts it to Markdown via [Turndown](https://github.com/mixmark-io/turndown), with a SoloMD-tuned preset (preserves headings / lists / tables / fenced code with language hint / blockquotes / links / images, strips scripts/styles/cookie banners, rewrites relative URLs to absolute).
+- The clipper extracts the page's main content via [Mozilla Readability](https://github.com/mozilla/readability) and converts it to Markdown via [Turndown](https://github.com/mixmark-io/turndown), with a Prodigy Brain-tuned preset (preserves headings / lists / tables / fenced code with language hint / blockquotes / links / images, strips scripts/styles/cookie banners, rewrites relative URLs to absolute).
 - A YAML front matter block is prepended:
   ```yaml
   ---
@@ -34,10 +36,10 @@ Every action ends with a desktop notification — "Saved to SoloMD inbox: <title
 
 ## First-time setup (pairing)
 
-1. Open SoloMD on your desktop, go to **Settings → Integrations → HTTP capture endpoint**, toggle it on, and click **Show / Copy** to grab the bearer token.
+1. Open Prodigy Brain on your desktop, go to **Settings → Integrations → HTTP capture endpoint**, toggle it on, and click **Show / Copy** to grab the bearer token.
 2. Open the clipper's **Settings** (toolbar popup → "Settings" button, or `chrome://extensions` → Details → Extension options).
-3. Paste the token. Endpoint URL stays at the default `http://127.0.0.1:7777` unless you changed it on the SoloMD side.
-4. Click **Test connection**. On success it shows the workspace path SoloMD currently has open. On failure it shows the exact server message.
+3. Paste the token. Endpoint URL stays at the default `http://127.0.0.1:7777` unless you changed it on the Prodigy Brain side.
+4. Click **Test connection**. On success it shows the workspace path Prodigy Brain currently has open. On failure it shows the exact server message.
 5. Save. You're paired.
 
 ## Build
@@ -99,7 +101,7 @@ Notes:
 
 ## End-to-end smoke test
 
-Two test scripts, both run without a built SoloMD desktop app:
+Two test scripts, both run without a built Prodigy Brain desktop app:
 
 ```bash
 pnpm test:markdown   # JSDOM-driven test of the Readability + turndown pipeline
@@ -124,4 +126,4 @@ If you change the endpoint URL to something non-loopback (`http://192.168.1.5:77
 
 ## License
 
-MIT — same as the parent SoloMD project.
+MIT — same as the parent Prodigy Brain project.

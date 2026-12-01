@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Build pipeline for the SoloMD web clipper.
+ * Build pipeline for the Prodigy Brain web clipper.
  *
  * Produces two parallel `dist/<target>/` directories — one for Chrome
  * (Manifest V3) and one for Firefox (Manifest V2) — plus zipped artefacts
@@ -22,12 +22,27 @@
  *   TARGET=firefox node scripts/build.mjs
  */
 import { build as esbuild } from 'esbuild';
-import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Zip a directory's contents, or the listed entries of it. On macOS and
+ * Linux this is the system `zip`. Windows has no `zip`, but since
+ * Windows 10 it ships a `tar.exe` that writes a proper zip (forward
+ * slashes inside, which the extension stores require).
+ */
+function zipDir(dir, zipPath, entries = ['.']) {
+  if (process.platform === 'win32') {
+    const tar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+    execFileSync(tar, ['-a', '-c', '-f', zipPath, '-C', dir, ...entries], { stdio: 'inherit' });
+  } else {
+    execFileSync('zip', ['-r', '-q', zipPath, ...entries], { cwd: dir, stdio: 'inherit' });
+  }
+}
 const ROOT = resolve(__dirname, '..');
 const SRC = join(ROOT, 'src');
 const DIST = join(ROOT, 'dist');
@@ -84,7 +99,7 @@ async function buildOne(target /* 'chrome' | 'firefox' */) {
   // 4. Zip up. Use the system `zip` CLI to keep dependencies tiny.
   const zipPath = join(DIST, `${target}.zip`);
   rmSync(zipPath, { force: true });
-  execSync(`zip -r -q ../${target}.zip .`, { cwd: outDir, stdio: 'inherit' });
+  zipDir(outDir, zipPath);
 
   console.log(`[${target}] ok → ${zipPath}`);
 }
@@ -94,6 +109,13 @@ async function buildSourceZip() {
   // web-clipper/ except node_modules + dist so reviewers can rebuild.
   const zipPath = join(DIST, 'source.zip');
   rmSync(zipPath, { force: true });
+  if (process.platform === 'win32') {
+    // No bash `find | zip` here: take the top-level entries except the heavy ones.
+    const skip = new Set(['node_modules', 'dist', 'dist-tsc', 'web-ext-artifacts']);
+    zipDir(ROOT, zipPath, readdirSync(ROOT).filter((name) => !skip.has(name)));
+    console.log(`[source] ok → ${zipPath}`);
+    return;
+  }
   // Use `find … -print | zip -@` so excludes are unambiguous — `zip -x` with
   // a leading-`./` walk has well-known quoting traps. `find -prune` cleanly
   // skips the heavy directories before zip ever sees them.

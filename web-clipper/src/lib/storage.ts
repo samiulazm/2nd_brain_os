@@ -8,9 +8,9 @@
 import browser from 'webextension-polyfill';
 
 export interface ClipperSettings {
-  /** Base URL of the SoloMD capture endpoint, e.g. http://127.0.0.1:7777 */
+  /** Base URL of the Prodigy Brain capture endpoint, e.g. http://127.0.0.1:7777 */
   endpoint: string;
-  /** Bearer token copied from SoloMD Settings → Integrations. */
+  /** Bearer token copied from Prodigy Brain Settings → Integrations. */
   token: string;
   /**
    * Optional sub-folder (relative to the workspace inbox folder) under which

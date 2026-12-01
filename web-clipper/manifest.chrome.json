@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "SoloMD Web Clipper",
+  "name": "Prodigy Brain Web Clipper",
   "version": "2.4.0",
-  "description": "Save the current page, your selection, or just the link to your local SoloMD inbox. Local-only — never phones home.",
+  "description": "Save the current page, your selection, or just the link to your local Prodigy Brain inbox. Local-only — never phones home.",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "SoloMD Web Clipper",
+    "default_title": "Prodigy Brain Web Clipper",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

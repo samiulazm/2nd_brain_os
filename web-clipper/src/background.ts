@@ -75,7 +75,7 @@ async function ensureContextMenus(): Promise<void> {
       contexts: ['page', 'link'],
     });
   } catch (e) {
-    console.warn('[solomd-clipper] contextMenus setup failed', e);
+    console.warn('[prodigy-clipper] contextMenus setup failed', e);
   }
 }
 
@@ -371,10 +371,10 @@ function notify(message: string, kind: 'success' | 'error'): void {
     void browser.notifications.create({
       type: 'basic',
       iconUrl: browser.runtime.getURL('icons/icon-128.png'),
-      title: kind === 'success' ? t('clipper.popup.title') : 'SoloMD',
+      title: kind === 'success' ? t('clipper.popup.title') : 'Prodigy Brain',
       message,
     });
   } catch (e) {
-    console.warn('[solomd-clipper] notify failed', e);
+    console.warn('[prodigy-clipper] notify failed', e);
   }
 }
