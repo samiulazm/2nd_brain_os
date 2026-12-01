@@ -213,6 +213,37 @@ export interface ScanStatus {
 export const STARTER_RECIPES = ['12-commitment-catcher', '14-daily-brief'] as const;
 
 /**
+ * The agents that came after the first two: the opportunity radar (once a
+ * day), follow-up drafts (weekday mornings) and the weekly review (Sunday).
+ * Setup turns them on with the starter pair; a folder set up before they
+ * existed is offered them once.
+ */
+export const MORE_RECIPES = ['13-opportunity-radar', '16-follow-up-drafts', '15-brain-weekly-review'] as const;
+
+/** Every agent "Turn it on" installs, in the order they are installed. */
+export const ALL_AGENT_RECIPES = [...STARTER_RECIPES, ...MORE_RECIPES] as const;
+
+/** A bundled recipe's name once installed: '12-commitment-catcher' becomes 'commitment-catcher'. */
+export function recipeSlug(stem: string): string {
+  return stem.replace(/^\d+-/, '');
+}
+
+/**
+ * The newer agents a folder does not have yet. Empty while the starter
+ * pair is missing too: then setup is the place, not an extra offer.
+ */
+export function missingAgents(installed: Iterable<string>): string[] {
+  const have = new Set(installed);
+  if (!STARTER_RECIPES.every((stem) => have.has(recipeSlug(stem)))) return [];
+  return MORE_RECIPES.filter((stem) => !have.has(recipeSlug(stem))).map(recipeSlug);
+}
+
+/** Where "not now" for the offer of newer agents is remembered, per folder. */
+export function agentsOfferKey(folder: string): string {
+  return `prodigy.agents.offer:${normPath(folder).replace(/\/+$/, '')}`;
+}
+
+/**
  * The sizes offered for a scan: 10, 30 and 100, as far as there are that
  * many notes, and never more choices than make a difference. With 45 notes
  * waiting the choices are 10, 30 and 45.

@@ -7,6 +7,9 @@ import {
   calendarDays,
   looksLikeFeedAddress,
   mailImportMessage,
+  missingAgents,
+  agentsOfferKey,
+  ALL_AGENT_RECIPES,
   phoneLine,
   peopleOnHome,
   personCounts,
@@ -220,6 +223,14 @@ test('the calendar, people and follow-ups are shaped for Home', () => {
   assert.equal(phoneLine({ ...phone, url: 'http://192.168.1.2:7780/p/k' }), 'home.phoneHintOn');
   assert.equal(phoneLine(phone), 'home.phoneNoNetwork');
   assert.equal(phoneLine({ ...phone, running: false, error: 'Port 7780 is in use by another program.' }), 'home.phoneHintError');
+
+  // The newer agents are offered to a folder that has the first two, and only the ones it lacks.
+  assert.deepEqual(missingAgents([]), [], 'nothing set up yet: setup is the place');
+  assert.deepEqual(missingAgents(['commitment-catcher']), []);
+  assert.deepEqual(missingAgents(['commitment-catcher', 'daily-brief']), ['opportunity-radar', 'follow-up-drafts', 'brain-weekly-review']);
+  assert.deepEqual(missingAgents(['commitment-catcher', 'daily-brief', 'opportunity-radar', 'brain-weekly-review']), ['follow-up-drafts']);
+  assert.deepEqual(missingAgents(ALL_AGENT_RECIPES.map((s) => s.replace(/^\d+-/, ''))), []);
+  assert.equal(agentsOfferKey('D:/Notes/'), agentsOfferKey('d:\\notes'));
 
   // No answer sends anything: the user sent it, the other person did it, or not now.
   assert.deepEqual([...FOLLOW_UP_ANSWERS], ['sent', 'done', 'later']);

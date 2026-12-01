@@ -34,7 +34,10 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { QR_MAX_BYTES, qrMatrix, qrSvgPath } from '../lib/qr';
 import {
   HOME_ON_LAUNCH_KEY,
-  STARTER_RECIPES,
+  ALL_AGENT_RECIPES,
+  agentsOfferKey,
+  missingAgents,
+  recipeSlug,
   absolutePath,
   costText,
   defaultScanSize,
@@ -111,6 +114,8 @@ const calendarAddress = ref('');
 const calendarBusy = ref(false);
 const calendarError = ref('');
 const importingMail = ref(false);
+// Agents added after this folder was set up, offered once.
+const newAgents = ref<string[]>([]);
 // Capture from the phone: a page this computer serves on the home Wi-Fi.
 const phone = ref<PhoneCapture | null>(null);
 const phonePanel = ref(false);
@@ -194,6 +199,7 @@ async function refresh() {
     people.value = peopleOnHome(p);
     calendar.value = c;
     phone.value = await invoke<PhoneCapture>('phone_capture_state').catch(() => null);
+    await loadNewAgents();
     if (openPerson.value && !people.value.some((x) => x.name === openPerson.value)) {
       openPerson.value = '';
       personBrief.value = null;
@@ -256,19 +262,47 @@ async function stopScan() {
 }
 
 /** Put the commitment catcher and the daily brief into this folder. */
+/** Which of the newer agents this folder lacks, unless the user said "not now". */
+async function loadNewAgents() {
+  if (!folder.value) {
+    newAgents.value = [];
+    return;
+  }
+  let declined = false;
+  try {
+    declined = localStorage.getItem(agentsOfferKey(folder.value)) === '1';
+  } catch {
+    /* no storage: offer */
+  }
+  const have = declined
+    ? []
+    : await invoke<{ slug: string }[]>('recipes_list', { workspace: folder.value }).catch(() => []);
+  newAgents.value = declined ? [] : missingAgents(have.map((r) => r.slug));
+}
+
+function declineNewAgents() {
+  if (!folder.value) return;
+  try {
+    localStorage.setItem(agentsOfferKey(folder.value), '1');
+  } catch {
+    /* no storage */
+  }
+  newAgents.value = [];
+}
+
 async function turnOnAgents() {
   if (!folder.value || scanBusy.value) return;
   scanBusy.value = true;
   try {
     const have = await invoke<{ slug: string }[]>('recipes_list', { workspace: folder.value });
     const slugs = new Set(have.map((r) => r.slug));
-    for (const stem of STARTER_RECIPES) {
-      // '12-commitment-catcher' installs as 'commitment-catcher'.
-      if (!slugs.has(stem.replace(/^\d+-/, ''))) {
+    for (const stem of ALL_AGENT_RECIPES) {
+      if (!slugs.has(recipeSlug(stem))) {
         await invoke('cookbook_install', { workspace: folder.value, fileStem: stem });
       }
     }
     await invoke('recipes_list', { workspace: folder.value });
+    newAgents.value = [];
     toasts.success(t('home.scanTurnedOn'));
     scanSize.value = 0;
     await loadScanPlan();
@@ -617,6 +651,21 @@ onBeforeUnmount(() => {
       @changed="refresh"
       @hidden="setupHidden = true"
     />
+
+    <section v-if="folder && newAgents.length && !showSetup" class="home__section" data-testid="home-new-agents">
+      <p class="home__reason">
+        {{ t('home.moreAgents', { list: newAgents.map((slug) => t('home.agentName_' + slug)).join(', ') }) }}
+      </p>
+      <p class="home__hint">{{ t('home.moreAgentsCost') }}</p>
+      <div class="home__row">
+        <button class="home__btn home__btn--primary" type="button" data-agents="on" :disabled="scanBusy" @click="turnOnAgents">
+          {{ t('home.moreAgentsOn') }}
+        </button>
+        <button class="home__btn" type="button" data-agents="later" @click="declineNewAgents">
+          {{ t('home.moreAgentsLater') }}
+        </button>
+      </div>
+    </section>
 
     <p v-if="!folder" class="home__empty">{{ t('home.noFolder') }}</p>
     <p v-else-if="failed" class="home__empty">{{ t('home.failed', { error: failed }) }}</p>
