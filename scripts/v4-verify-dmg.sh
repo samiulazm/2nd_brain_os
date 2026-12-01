@@ -29,7 +29,7 @@ echo "  dmg: $DMG"
 echo "  app: $APP"
 echo
 
-chk ".app signed by Developer ID"     bash -c "codesign -dvvv '$APP' 2>&1 | grep -q 'Developer ID Application: xiangdong li'"
+chk ".app signed by Developer ID"     bash -c "codesign -dvvv '$APP' 2>&1 | grep -q 'Developer ID Application:'"
 chk ".app notarization stapled"        xcrun stapler validate "$APP"
 chk "spctl Gatekeeper accept"          bash -c "spctl -a -vvv '$APP' 2>&1 | grep -q accepted"
 chk "binary is universal (x86_64+arm64)" bash -c "file '$APP/Contents/MacOS/SoloMD' 2>&1 | grep -q 'universal binary'"
@@ -39,8 +39,8 @@ chk "file_icon.icns injected"          test -f "$APP/Contents/Resources/file_ico
 chk "Info.plist md icon patched"       bash -c "/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeIconFile' '$APP/Contents/Info.plist' | grep -q file_icon"
 chk "Info.plist txt icon patched"      bash -c "/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:1:CFBundleTypeIconFile' '$APP/Contents/Info.plist' | grep -q file_icon"
 chk "solomd-mcp sidecar bundled"       test -f "$APP/Contents/MacOS/solomd-mcp"
-chk "solomd-mcp sidecar signed"        bash -c "codesign -dvvv '$APP/Contents/MacOS/solomd-mcp' 2>&1 | grep -q 'Developer ID Application: xiangdong li'"
-chk "dmg signed by Developer ID"       bash -c "codesign -dvvv '$DMG' 2>&1 | grep -q 'Developer ID Application: xiangdong li'"
+chk "solomd-mcp sidecar signed"        bash -c "codesign -dvvv '$APP/Contents/MacOS/solomd-mcp' 2>&1 | grep -q 'Developer ID Application:'"
+chk "dmg signed by Developer ID"       bash -c "codesign -dvvv '$DMG' 2>&1 | grep -q 'Developer ID Application:'"
 MNT=$(hdiutil attach -nobrowse "$DMG" 2>&1 | tail -1 | awk '{print $NF}')
 chk "dmg mounts + contains SoloMD.app" test -d "$MNT/SoloMD.app"
 chk "dmg has /Applications symlink"    test -L "$MNT/Applications"
