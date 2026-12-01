@@ -20,7 +20,7 @@ Put `[TOC]` on a line by itself to generate a linked, nested list of the documen
 
 ## Inline
 
-**bold**, *italic*, ~~strikethrough~~, ==marked==, `inline code`, [link](https://solomd.app), and footnotes[^1].
+**bold**, *italic*, ~~strikethrough~~, ==marked==, `inline code`, [link](https://example.com), and footnotes[^1].
 
 [^1]: Footnotes are auto-numbered.
 

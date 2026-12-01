@@ -3425,9 +3425,11 @@ function onSelectPdfFont(v: string) {
           </div>
         </section>
 
-        <!-- App Store builds send no usage data at all (lib/telemetry.ts), so
-             there is no switch to show. -->
-        <section v-if="!IS_APP_STORE_BUILD" data-cat="advanced">
+        <!-- App Store builds send no usage data at all (lib/telemetry.ts), and
+             neither does Prodigy Brain (lib/brand.ts), so there is no switch
+             to show: a switch for something that never happens would be a
+             false statement. -->
+        <section v-if="UPSTREAM_SERVICES_ENABLED && !IS_APP_STORE_BUILD" data-cat="advanced">
           <label>
             <input type="checkbox" :checked="settings.telemetryEnabled" @change="settings.toggleTelemetry()" />
             {{ t('settings.telemetry') }}
