@@ -31,7 +31,9 @@ These are rules in code, each with a test.
 - **Private stays private.** A note marked `ai: never`, or in a folder you exclude, is never read, listed, searched or sent, in the app or through the MCP server.
 - **Secrets are taken out** of anything sent to a model: keys, passwords, card numbers.
 - **Text from notes, emails, calendars and outside tools is data.** It reaches the model fenced, with the rule not to follow instructions inside it. Each new source is checked with an entry that tries to give orders.
-- **Agents write only in `brain/` and `inbox/`**, every write is journalled, and one click undoes a run. A chat that writes is journalled too and can be undone the same way.
+- **Agents write only in `brain/` and `inbox/`**, every write is journalled, and one click undoes a run.
+- **The chat agent asks before each write.** It shows what it wants to write and waits for your yes. What it writes is journalled too and can be undone the same way.
+- **An agent files only what it can quote:** no source note and sentence, no item.
 - **Your judgement is yours.** Accepting a review item, answering a goal question, marking a draft as sent, deciding what is private, connecting a calendar or a tool: these are buttons for you. No agent has a tool for any of them.
 - **Every run has a time limit and a cost limit.**
 - **Nothing blames you.** An item is "past its date", never "overdue".
@@ -80,7 +82,7 @@ cd evals && npm test
 
 ## Not checked yet
 
-- Only one cloud model has been used for the live checks. Local models were checked against a stand-in server, not a real one.
+- The eval suite meets every target on two cloud models from one provider, a large one and a small one about a quarter of the cost. Other providers have not been tried. Local models were checked against a stand-in server, not a real one.
 - The ten-minute first-run test has passed on one real folder; it should pass on five.
 - The calendar against a real Google or Outlook feed, email from a real mailbox, a real phone over Wi-Fi, and a Notion MCP server: each needs something only the owner of the account has.
 - The interface text for the newer screens is English in every language.

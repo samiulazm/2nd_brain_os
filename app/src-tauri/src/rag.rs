@@ -686,6 +686,12 @@ pub fn rag_search_inner(
     if !db_p.exists() {
         return Err("index not built yet — call rag_reindex first".into());
     }
+    // Catch up before answering. The index used to be refreshed only when
+    // the editor saved a note, so a capture, an agent's note, an imported
+    // email or a synced file stayed invisible to search until someone
+    // pressed "reindex". The scan only re-reads files whose time or size
+    // changed, and drops notes that are gone.
+    let _ = run_indexer(&folder_p, false);
     let conn = open_db(&db_p)?;
     let qv = embed(q);
 
@@ -860,6 +866,45 @@ mod tests {
             s_rel > s_unrel,
             "expected related>unrelated, got rel={s_rel} unrel={s_unrel}"
         );
+    }
+
+    #[test]
+    fn search_sees_notes_that_changed_since_the_index_was_built() {
+        let dir = std::env::temp_dir().join(format!(
+            "prodigy-rag-fresh-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let folder = dir.to_string_lossy().to_string();
+        let top = |query: &str| -> Vec<String> {
+            rag_search_inner(folder.clone(), query.to_string(), 3)
+                .unwrap()
+                .into_iter()
+                .filter(|h| h.score > 0.2)
+                .map(|h| h.name)
+                .collect()
+        };
+        fs::write(dir.join("bread.md"), "# Bread\n\nNotes on baking sourdough bread with a rye starter and a long cold proof.\n").unwrap();
+        fs::write(dir.join("taxes.md"), "# Taxes\n\nQuarterly tax filing deadlines and which receipts the accountant needs.\n").unwrap();
+        rag_reindex_inner(folder.clone()).unwrap();
+        assert_eq!(top("sourdough bread baking").first().map(String::as_str), Some("bread.md"));
+        assert!(!top("kombucha fermentation").contains(&"drinks.md".to_string()));
+
+        // A note that arrives after the index was built (a capture, an agent, a sync).
+        fs::write(dir.join("drinks.md"), "# Drinks\n\nKombucha fermentation takes about ten days with a healthy scoby.\n").unwrap();
+        assert_eq!(top("kombucha fermentation").first().map(String::as_str), Some("drinks.md"));
+        // A note that was rewritten.
+        fs::write(dir.join("taxes.md"), "# Garden\n\nPlanting tomatoes and basil on the allotment after the last frost in spring.\n").unwrap();
+        assert_eq!(top("planting tomatoes allotment").first().map(String::as_str), Some("taxes.md"));
+        // What it shows for that note is the new text, not what used to be there.
+        let all = rag_search_inner(folder.clone(), "quarterly tax filing receipts accountant".to_string(), 10).unwrap();
+        assert!(all.iter().all(|h| !h.snippet.contains("Quarterly tax filing")), "{all:?}");
+        assert!(all.iter().any(|h| h.name == "taxes.md" && h.snippet.contains("tomatoes")), "{all:?}");
+        // A note that is gone.
+        fs::remove_file(dir.join("bread.md")).unwrap();
+        assert!(!top("sourdough bread baking").contains(&"bread.md".to_string()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

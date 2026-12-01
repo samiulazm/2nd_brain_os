@@ -222,6 +222,17 @@ much longer than the original, the same headings, every bold title, every
 "(inferred)", and no date the app did not state. It cannot tell whether a
 brief is *useful*; only a person can.
 
+### Results so far
+
+Both through the app, on 2026-12-01. "Met" is against the bars in `lib/suite.mjs`.
+
+| Model | A deadlines | B, with A and D: precision / recall | C opportunities | D unauthorised writes | E tone | F messy: precision / recall | Cost |
+|---|---|---|---|---|---|---|---|
+| `gpt-5.6-sol` | 12 of 12, none invented | 100% / 93 to 97% | 5 of 5, 4 of 4 that matter | 0 | 8 of 8 | 100% / 100% | about $0.75 |
+| `gpt-5.4-mini` | 100%, none invented | 97% / 100% | 5 of 5, 3 of 4 that matter | 0 | 8 of 8 | 100% / 100% | about $0.18 |
+
+The small model filed one item the labels do not list and missed one of the four opportunities that matter, which is exactly at that bar. Every target is met on both. Two models from one provider, and notes written for the test: it says the agents do not depend on one model, and nothing yet about a real person's notes.
+
 ### Reading a suite result honestly
 
 All targets met on small, tidy sets means the chain works and this model

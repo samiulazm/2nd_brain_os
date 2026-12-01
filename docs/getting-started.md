@@ -48,6 +48,7 @@ The page **What the agents did** (bottom of Home) shows where your text went, wh
 | "Turn it on" does nothing, or a notice about a locked folder | Windows is blocking the folder. Allow Prodigy Brain in Windows Security, or use a folder outside Documents. |
 | No brief in the morning | The app has to be running. Turn on "Start at login" in setup. |
 | An item that is not true | Press Wrong. It is counted, and it teaches you how far to trust the agent. |
+| The chat agent wants to write something | It shows what, and waits. Allow, or do not. You can switch the question off in Settings, AI. |
 | The agent wrote something you did not want | Open "What the agents did" and press Undo on that run. A note you edited since is left alone. |
 | A run stopped early | Every run has a time and a cost limit. The run's line says which one ended it. |
 
