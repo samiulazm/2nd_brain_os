@@ -9,6 +9,7 @@ import SupportDialog from './SupportDialog.vue';
 import { useI18n } from '../i18n';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
 import { UPSTREAM_SERVICES_ENABLED } from '../lib/brand';
+import { checkOwnUpdate, releasesPage, type OwnUpdate } from '../lib/own-update';
 import {
   supporterRecord,
   iapUseStoreFlow,
@@ -26,6 +27,36 @@ const supportOpen = ref(false);
 const activeBadge = computed(() => badgeInfo(supporterRecord.value.active, isZh.value));
 
 const VERSION = ref('…');
+
+// The update check: asked when the user clicks, never by itself.
+const checking = ref(false);
+const update = ref<OwnUpdate | null>(null);
+const updateText = computed(() => {
+  if (checking.value) return 'Asking GitHub…';
+  switch (update.value?.kind) {
+    case 'newer':
+      return `Version ${update.value.version} is available.`;
+    case 'current':
+      return 'You have the newest version.';
+    case 'none':
+      return 'No release has been published yet.';
+    case 'limited':
+      return 'GitHub is limiting requests from this network right now. Try again in an hour, or open the releases page.';
+    case 'failed':
+      return 'The check did not get an answer. You can open the releases page instead.';
+    default:
+      return '';
+  }
+});
+async function checkUpdate() {
+  if (checking.value) return;
+  checking.value = true;
+  try {
+    update.value = await checkOwnUpdate(VERSION.value);
+  } finally {
+    checking.value = false;
+  }
+}
 onMounted(async () => {
   void initSupporterState();
   try {
@@ -141,15 +172,38 @@ async function visit(url: string) {
         </button>
       </div>
 
-      <p class="about__tagline">
-        One file. One window. Just write.<br />
-        <span class="about__tagline-zh">一个文件,一个窗口,专心写作。</span>
-      </p>
+      <p class="about__tagline">A second brain that reads your notes and tells you what matters.</p>
 
       <p class="about__desc">
-        A lightweight, cross-platform Markdown + plain text editor.<br />
-        <span class="about__desc-zh">一款轻量、跨平台的 Markdown 与纯文本编辑器。</span>
+        Your notes stay plain Markdown files on this computer. Agents find what you promised and what you are
+        waiting for, and write a brief each morning. Nothing is sent anywhere except to the model you chose.
       </p>
+
+      <div class="about__update">
+        <button class="about__check" type="button" data-testid="about-check-update" :disabled="checking" @click="checkUpdate">
+          Check for updates
+        </button>
+        <button
+          v-if="update?.kind === 'newer'"
+          class="about__check"
+          type="button"
+          data-testid="about-open-release"
+          @click="visit(update.url)"
+        >
+          Open the download page
+        </button>
+        <button
+          v-if="update?.kind === 'limited' || update?.kind === 'failed'"
+          class="about__check"
+          type="button"
+          data-testid="about-open-releases"
+          @click="visit(releasesPage())"
+        >
+          Open the releases page
+        </button>
+        <div v-if="updateText" class="about__update-text" data-testid="about-update-text" role="status">{{ updateText }}</div>
+        <div class="about__update-note">Asks GitHub for the newest release when you click. It never checks by itself.</div>
+      </div>
 
       <div v-if="UPSTREAM_SERVICES_ENABLED" class="about__links">
         <button class="about__link" @click="visit(links.website)">
@@ -286,6 +340,37 @@ async function visit(url: string) {
 }
 .about__tagline-zh {
   color: var(--text-2);
+}
+.about__update {
+  margin: 14px 0 6px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.about__check {
+  padding: 5px 12px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.about__check:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.about__update-text,
+.about__update-note {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.about__update-note {
+  font-size: 11px;
+  color: var(--text-faint);
 }
 .about__desc {
   font-size: 12px;

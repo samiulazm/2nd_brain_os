@@ -1,3 +1,7 @@
+import { getVersion } from '@tauri-apps/api/app';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { UPSTREAM_SERVICES_ENABLED } from '../lib/brand';
+import { checkOwnUpdate, releasesPage } from '../lib/own-update';
 import { ref } from 'vue';
 import { checkForUpdate, downloadAndInstallUpdate } from '../lib/check-update';
 import { useToastsStore } from '../stores/toasts';
@@ -128,6 +132,25 @@ export function useUpdateCheck() {
     if (checking.value) return;
     checking.value = true;
     try {
+      // The original project's update feed is off in this app. Ask Prodigy
+      // Brain's own repository, and say plainly what came back: it used to
+      // answer "up to date" here without asking anyone.
+      if (!UPSTREAM_SERVICES_ENABLED) {
+        const own = await checkOwnUpdate(await getVersion());
+        if (own.kind === 'newer') {
+          const page = own.url;
+          toasts.success(t('settings.updateOwnNewer', { v: own.version }), 10000, () => void openUrl(page));
+        } else if (own.kind === 'current') {
+          toasts.info(t('settings.upToDate'));
+        } else if (own.kind === 'none') {
+          toasts.info(t('settings.updateOwnNone'));
+        } else if (own.kind === 'limited') {
+          toasts.success(t('settings.updateOwnLimited'), 10000, () => void openUrl(releasesPage()));
+        } else {
+          toasts.error(t('settings.updateCheckFailed'));
+        }
+        return;
+      }
       const r = await checkForUpdate();
       if (r.error) {
         // Both solomd.app proxy + GitHub/Gitee direct failed (offline / DNS / etc).

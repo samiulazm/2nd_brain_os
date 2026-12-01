@@ -114,6 +114,16 @@ const calendarAddress = ref('');
 const calendarBusy = ref(false);
 const calendarError = ref('');
 const importingMail = ref(false);
+// The user's own rating of today's brief, 1 to 5. Counted on the trust page.
+const briefRating = ref<number | null>(null);
+async function rateBrief(n: number) {
+  if (!folder.value) return;
+  try {
+    briefRating.value = await invoke<number>('brain_rate_brief', { workspace: folder.value, rating: n });
+  } catch (e) {
+    toasts.error(String(e));
+  }
+}
 // Agents added after this folder was set up, offered once.
 const newAgents = ref<string[]>([]);
 // Capture from the phone: a page this computer serves on the home Wi-Fi.
@@ -199,6 +209,7 @@ async function refresh() {
     people.value = peopleOnHome(p);
     calendar.value = c;
     phone.value = await invoke<PhoneCapture>('phone_capture_state').catch(() => null);
+    briefRating.value = await invoke<number | null>('brain_brief_rating', { workspace: folder.value }).catch(() => null);
     await loadNewAgents();
     if (openPerson.value && !people.value.some((x) => x.name === openPerson.value)) {
       openPerson.value = '';
@@ -731,6 +742,27 @@ onBeforeUnmount(() => {
             </ul>
           </template>
           <p v-if="brief.calendar_more" class="home__hint">{{ t('home.calMore', { n: brief.calendar_more }) }}</p>
+        </div>
+
+        <div v-if="brief.items.length" class="home__rating" data-testid="home-brief-rating">
+          <span class="home__hint">
+            {{ briefRating ? t('home.rateThanks', { n: briefRating }) : t('home.rateAsk') }}
+          </span>
+          <span class="home__answers home__answers--inline" role="group" :aria-label="t('home.rateAsk')">
+            <button
+              v-for="n in 5"
+              :key="n"
+              class="home__answer"
+              :class="{ 'home__answer--on': briefRating === n }"
+              type="button"
+              :data-rate="n"
+              :aria-label="t('home.rateLabel', { n })"
+              :aria-pressed="briefRating === n"
+              @click="rateBrief(n)"
+            >
+              {{ n }}
+            </button>
+          </span>
         </div>
       </section>
 
@@ -1438,6 +1470,16 @@ onBeforeUnmount(() => {
 .home__input {
   margin-top: 6px;
   resize: none;
+}
+.home__rating {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
+.home__answers--inline {
+  margin-top: 0;
 }
 .home__phone {
   margin-top: 10px;

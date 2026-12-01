@@ -521,6 +521,29 @@ pub async fn brain_mail_sweep(workspace: String) -> Result<brain_core::mail::Imp
         .map_err(|e| format!("brain_mail_sweep join: {e}"))
 }
 
+/// How useful the user found today's brief, 1 to 5. Kept in the vault and
+/// counted on the trust page. A button for the user, never an agent tool.
+#[tauri::command]
+pub async fn brain_rate_brief(workspace: String, rating: u8) -> Result<u8, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        brain_core::numbers::rate_brief(&ws, &memory::format_date(memory::today_days()), rating).map(|_| rating)
+    })
+    .await
+    .map_err(|e| format!("brain_rate_brief join: {e}"))?
+}
+
+/// Today's rating, if the user gave one.
+#[tauri::command]
+pub async fn brain_brief_rating(workspace: String) -> Result<Option<u8>, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        brain_core::numbers::ratings(&ws).get(&memory::format_date(memory::today_days())).copied()
+    })
+    .await
+    .map_err(|e| format!("brain_brief_rating join: {e}"))
+}
+
 /// The people on record, for Home.
 #[tauri::command]
 pub async fn brain_people(workspace: String) -> Result<Vec<brain_core::people::PersonSummary>, String> {
@@ -624,10 +647,21 @@ fn create_capture(workspace: &Path, args: &Value) -> Result<Value, String> {
     Ok(json!({ "ok": true, "path": path }))
 }
 
+/// Inside an agent run, an item must say where it was read: the note and
+/// the sentence. The user filing something by hand, or asking for it in a
+/// chat, owes nobody a source.
+fn require_source(origin: &Option<String>, args: &Value) -> Result<(), String> {
+    if origin.is_some() && (text(args, "source").is_none() || text(args, "source_quote").is_none()) {
+        return Err("no source given. An agent files only what it can quote: pass source (the note it read) and source_quote (the sentence, word for word).".into());
+    }
+    Ok(())
+}
+
 fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
     let title = text(args, "title").ok_or("title: required")?;
     // Inside a direct-write run, stamp the note with the run that filed it.
     let origin = super::agent_zone::active_run_id(workspace);
+    require_source(&origin, args)?;
     // A person named for the first time gets a note. Inside a direct-write
     // run that note belongs to the run: it is journalled, so Undo takes it
     // back with the commitment.
@@ -663,6 +697,7 @@ fn create_commitment(workspace: &Path, args: &Value) -> Result<Value, String> {
 fn create_opportunity(workspace: &Path, args: &Value) -> Result<Value, String> {
     let title = text(args, "title").ok_or("title: required")?;
     let origin = super::agent_zone::active_run_id(workspace);
+    require_source(&origin, args)?;
     let created = memory::create_opportunity(
         workspace,
         &memory::NewOpportunity {
@@ -1119,6 +1154,40 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_files_only_what_it_can_quote() {
+        use super::super::{agent_tools, agent_zone};
+        let vault = std::env::temp_dir().join(format!("prodigy-cite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault);
+        std::fs::create_dir_all(vault.join("Daily")).unwrap();
+        std::fs::write(vault.join("Daily/monday.md"), "I'll send Anna the deck by Friday.\nThe grant closes on the 20th.\n").unwrap();
+        let run_dir = vault.join(".solomd").join("agent-runs").join("run-cite");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        // By hand, or in a chat, no source is owed.
+        assert!(dispatch(&vault, "create_commitment", &json!({ "title": "Tidy the desk" })).unwrap().is_ok());
+
+        agent_zone::begin(&vault, "run-cite", &run_dir);
+        for (tool, args) in [
+            ("create_commitment", json!({ "title": "Send Anna the deck" })),
+            ("create_commitment", json!({ "title": "Send Anna the deck", "source": "Daily/monday.md" })),
+            ("create_commitment", json!({ "title": "Send Anna the deck", "source_quote": "I'll send Anna the deck by Friday." })),
+            ("create_opportunity", json!({ "title": "Founder grant", "why": "It pays for the beta" })),
+        ] {
+            let err = agent_tools::dispatch_tool_inner(&vault, tool, args).unwrap_err();
+            assert!(err.starts_with("no source given"), "{tool}: {err}");
+        }
+        // With both, it is filed.
+        agent_tools::dispatch_tool_inner(&vault, "create_commitment", json!({ "title": "Send Anna the deck", "source": "Daily/monday.md", "source_quote": "I'll send Anna the deck by Friday." })).unwrap();
+        agent_tools::dispatch_tool_inner(&vault, "create_opportunity", json!({ "title": "Founder grant", "source": "Daily/monday.md", "source_quote": "The grant closes on the 20th." })).unwrap();
+        // What was refused and not filed after all waits for the user, once per title.
+        let kept = file_refusals(&vault);
+        let written = agent_zone::end(&vault);
+        assert_eq!(written.iter().filter(|w| w.tool.starts_with("create_")).count(), 2);
+        assert!(kept.len() <= 2, "{kept:?}");
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
     fn the_user_decides_what_is_private() {
         let vault = std::env::temp_dir().join(format!("prodigy-privacy-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&vault);
@@ -1304,6 +1373,8 @@ mod tests {
             "outside_tools_allow", "outside_tools_save", "outside_tools_connect", "outside_tools_set_mode", "outside_tools_set_secret",
             // Opening a page to the home network is the user's switch.
             "phone_capture_set_enabled", "phone_capture_new_link", "phone_capture_state",
+            // How good a brief was is the user's to say.
+            "brain_rate_brief", "rate_brief", "brain_brief_rating",
             // The calendar address is the user's to give and to take away.
             "calendar_set_feed", "calendar_remove", "calendar_status",
         ] {

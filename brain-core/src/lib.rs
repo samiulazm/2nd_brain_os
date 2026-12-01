@@ -21,6 +21,7 @@ pub mod brief;
 pub mod calendar;
 pub mod drafts;
 pub mod mail;
+pub mod numbers;
 pub mod people;
 pub mod privacy;
 pub mod redact;

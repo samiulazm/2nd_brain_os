@@ -69,6 +69,11 @@ export interface TrustReport {
   destinations: Destination[];
   /** Servers outside the app that agents called. */
   outside: OutsideUse[];
+  /** How it is going, as counts. */
+  numbers: Numbers;
+  run_numbers: RunNumbers;
+  /** The numbers as the text "copy" puts on the clipboard. */
+  share_text: string;
   privacy: PrivacySummary;
 }
 
@@ -114,4 +119,61 @@ export function durationText(seconds: number | null): string {
   if (seconds < 60) return `${seconds} s`;
   const rest = seconds % 60;
   return rest ? `${Math.floor(seconds / 60)} min ${rest} s` : `${Math.floor(seconds / 60)} min`;
+}
+
+/** Counts from the memory notes (brain-core `numbers.rs`). No names in it. */
+export interface Numbers {
+  agent_found: number;
+  kept: number;
+  let_go: number;
+  wrong: number;
+  not_judged: number;
+  /** 0 to 1; absent until the user has judged something. */
+  precision?: number;
+  proposals_accepted: number;
+  proposals_dismissed: number;
+  proposals_waiting: number;
+  commitments_open: number;
+  commitments_closed: number;
+  opportunities_found: number;
+  opportunities_acted: number;
+  follow_ups_sent: number;
+  goals: number;
+  people: number;
+  briefs: number;
+  brief_days_lately: number;
+  briefs_rated: number;
+  brief_rating?: number;
+  rated_today?: number;
+  weekly_reviews: number;
+}
+
+export interface RunNumbers {
+  runs: number;
+  failed: number;
+  stopped: number;
+  undone: number;
+  minutes_to_first_brief: number | null;
+}
+
+/** The targets the product is held to (Section 7 of the plan). */
+export const TARGETS = { right: 0.9, proposals: 0.25, rating: 4, firstBriefMinutes: 10 } as const;
+
+/**
+ * Which targets are met. `null` means there is not enough to say yet: a
+ * target is never shown as missed on the strength of nothing.
+ */
+export function targetsMet(n: Numbers, r: RunNumbers): Record<'right' | 'proposals' | 'rating' | 'first', boolean | null> {
+  const decided = n.proposals_accepted + n.proposals_dismissed;
+  return {
+    right: n.precision === undefined ? null : n.precision >= TARGETS.right,
+    proposals: decided === 0 ? null : n.proposals_accepted / decided > TARGETS.proposals,
+    rating: n.brief_rating === undefined ? null : n.brief_rating > TARGETS.rating,
+    first: r.minutes_to_first_brief === null ? null : r.minutes_to_first_brief < TARGETS.firstBriefMinutes,
+  };
+}
+
+/** `0.67` as `67%`. */
+export function percent(share: number): string {
+  return `${Math.round(share * 100)}%`;
 }

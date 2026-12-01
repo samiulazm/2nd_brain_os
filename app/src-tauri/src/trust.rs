@@ -72,6 +72,93 @@ pub struct Destination {
     pub cost_usd: f64,
 }
 
+/// How the runs went, as counts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunNumbers {
+    pub runs: usize,
+    pub failed: usize,
+    /// Ended by their time or cost limit.
+    pub stopped: usize,
+    pub undone: usize,
+    /// Minutes from the first run of any agent to the first brief that was
+    /// written. `None` until there is a brief.
+    pub minutes_to_first_brief: Option<i64>,
+}
+
+fn run_numbers(metas: &[RunMeta]) -> RunNumbers {
+    let mut n = RunNumbers { runs: metas.len(), ..Default::default() };
+    for r in metas {
+        if r.status == "undone" {
+            n.undone += 1;
+        } else if r.stopped_by.is_some() {
+            n.stopped += 1;
+        } else if r.status == "error" {
+            n.failed += 1;
+        }
+    }
+    let first_run = metas.iter().map(|r| r.started_at).min();
+    let first_brief = metas
+        .iter()
+        .filter(|r| r.status == "ok" && r.recipe.as_ref().is_some_and(|x| x.path.replace('\\', "/").ends_with("daily-brief.yml")))
+        .filter_map(|r| r.ended_at)
+        .min();
+    if let (Some(start), Some(brief)) = (first_run, first_brief) {
+        n.minutes_to_first_brief = Some(((brief - start).max(0) + 59) / 60);
+    }
+    n
+}
+
+/// The numbers as plain text: exactly what "copy my numbers" puts on the
+/// clipboard. Counts only. No title, name, path or word from a note.
+pub fn share_text(report: &TrustReport, day: &str) -> String {
+    let n = &report.numbers;
+    let r = &report.run_numbers;
+    let pct = |x: Option<f64>| x.map(|p| format!("{}%", (p * 100.0).round())).unwrap_or_else(|| "not judged yet".into());
+    let mut out = vec![
+        format!("Prodigy Brain, my numbers on {day}"),
+        format!(
+            "Found by agents: {}. Kept {}, let go {}, wrong {}, not judged {}. Right when judged: {}.",
+            n.agent_found, n.kept, n.let_go, n.wrong, n.not_judged, pct(n.precision)
+        ),
+        format!(
+            "Held back for my decision: {}. Accepted {}, dismissed {}, waiting {}.",
+            n.proposals_accepted + n.proposals_dismissed + n.proposals_waiting,
+            n.proposals_accepted,
+            n.proposals_dismissed,
+            n.proposals_waiting
+        ),
+        format!(
+            "Commitments: {} open, {} closed. Opportunities: {} found, {} acted on.",
+            n.commitments_open, n.commitments_closed, n.opportunities_found, n.opportunities_acted
+        ),
+        format!(
+            "Briefs: {} saved, on {} of the last {} days. My rating: {}.",
+            n.briefs,
+            n.brief_days_lately,
+            brain_core::numbers::RECENT_DAYS,
+            match n.brief_rating {
+                Some(avg) => format!("{avg} of 5 over {} briefs", n.briefs_rated),
+                None => "none given yet".into(),
+            }
+        ),
+        format!("Weekly reviews: {}. Follow-ups I sent: {}. Goals: {}. People: {}.", n.weekly_reviews, n.follow_ups_sent, n.goals, n.people),
+        format!("Agent runs: {}. Stopped by a limit {}, failed {}, undone {}.", r.runs, r.stopped, r.failed, r.undone),
+        match r.minutes_to_first_brief {
+            Some(m) => format!("From the first run to the first brief: {m} minutes."),
+            None => "No brief written by an agent yet.".into(),
+        },
+        format!(
+            "Notes sent to a model: {}. Secrets taken out first: {}. Cost on my key: ${:.2}.",
+            report.all.notes, report.all.secrets_removed, report.all.cost_usd
+        ),
+    ];
+    if !report.destinations.is_empty() {
+        let models: Vec<String> = report.destinations.iter().map(|d| format!("{} {}", d.provider, d.model)).collect();
+        out.push(format!("Models used: {}.", models.join(", ")));
+    }
+    out.join("\n") + "\n"
+}
+
 /// A server the user connected, and how much agents used it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OutsideUse {
@@ -95,6 +182,11 @@ pub struct TrustReport {
     pub destinations: Vec<Destination>,
     /// Servers outside the app that agents called, most used first.
     pub outside: Vec<OutsideUse>,
+    /// How it is going, counted from the memory notes.
+    pub numbers: brain_core::numbers::Numbers,
+    pub run_numbers: RunNumbers,
+    /// The numbers as the text "copy my numbers" would copy.
+    pub share_text: String,
     pub privacy: brain_core::privacy::Summary,
 }
 
@@ -206,15 +298,21 @@ pub fn report_from(workspace: &Path, metas: &[RunMeta], now: i64) -> TrustReport
     }
     outside.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.server.cmp(&b.server)));
 
-    TrustReport {
+    let today = brain_core::memory::today_days();
+    let mut report = TrustReport {
         runs: metas.iter().take(RUNS_SHOWN).map(|m| run_of(workspace, m)).collect(),
         more: metas.len().saturating_sub(RUNS_SHOWN),
         week: totals(metas.iter().filter(|r| now - r.started_at <= WEEK_SECS)),
         all: totals(metas.iter()),
         destinations,
         outside,
+        numbers: brain_core::numbers::numbers(workspace, today),
+        run_numbers: run_numbers(metas),
+        share_text: String::new(),
         privacy: brain_core::privacy::summary(workspace),
-    }
+    };
+    report.share_text = share_text(&report, &brain_core::memory::format_date(today));
+    report
 }
 
 pub fn report(workspace: &Path) -> TrustReport {
@@ -289,6 +387,55 @@ mod tests {
             stopped_by: None,
             outside_calls: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_numbers_can_be_shared_because_they_name_nothing() {
+        let ws = std::env::temp_dir().join(format!("prodigy-trust-numbers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("brain/commitments")).unwrap();
+        std::fs::write(
+            ws.join("brain/commitments/secret-deal.md"),
+            "---\ntype: commitment\ntitle: \"Call Anna about the secret deal\"\nstatus: open\norigin: \"run-1\"\nconfirmed: true\nperson: \"[[Anna]]\"\n---\n# Call Anna about the secret deal\n",
+        )
+        .unwrap();
+        brain_core::numbers::rate_brief(&ws, "2026-12-01", 4).unwrap();
+
+        let mut first = run("a", 3, "gpt", &["Daily/private-thoughts.md"], true);
+        first.recipe.as_mut().unwrap().path = ".solomd\\agents\\commitment-catcher.yml".into();
+        let mut brief = run("b", 3, "gpt", &[], true);
+        brief.recipe.as_mut().unwrap().path = ".solomd/agents/daily-brief.yml".into();
+        brief.started_at += 300;
+        brief.ended_at = Some(first.started_at + 400);
+        let mut stopped = run("c", 2, "gpt", &[], true);
+        stopped.status = "error".into();
+        stopped.stopped_by = Some("it reached its time limit (300 s)".into());
+        let mut failed = run("d", 1, "gpt", &[], true);
+        failed.status = "error".into();
+        let mut undone = run("e", 1, "gpt", &[], true);
+        undone.status = "undone".into();
+
+        let report = report_from(&ws, &[undone, failed, stopped, brief, first], NOW);
+        assert_eq!(
+            report.run_numbers,
+            RunNumbers { runs: 5, failed: 1, stopped: 1, undone: 1, minutes_to_first_brief: Some(7) }
+        );
+        assert_eq!((report.numbers.agent_found, report.numbers.kept, report.numbers.briefs_rated), (1, 1, 1));
+        let text = &report.share_text;
+        for part in [
+            "Found by agents: 1. Kept 1, let go 0, wrong 0, not judged 0. Right when judged: 100%.",
+            "Agent runs: 5. Stopped by a limit 1, failed 1, undone 1.",
+            "From the first run to the first brief: 7 minutes.",
+            "My rating: 4 of 5 over 1 briefs.",
+            "Notes sent to a model: 1.",
+            "Models used: openai gpt.",
+        ] {
+            assert!(text.contains(part), "missing {part:?} in\n{text}");
+        }
+        for private in ["Anna", "secret", "private-thoughts", "Daily/", ".md", "run-1"] {
+            assert!(!text.contains(private), "{private} in\n{text}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

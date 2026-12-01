@@ -25,6 +25,7 @@ import { useTrustView } from '../composables/useTrustView';
 import { useI18n } from '../i18n';
 import { absolutePath, costText, tokensText } from '../lib/home';
 import { outsideSummary } from '../lib/outside';
+import { percent, targetsMet } from '../lib/trust';
 import OutsideTools from './OutsideTools.vue';
 import {
   TRUST_FIRST,
@@ -51,6 +52,23 @@ const loading = ref(false);
 const shown = ref(TRUST_FIRST);
 const newFolder = ref('');
 const busy = ref('');
+// The numbers as text: shown before anything is copied.
+const showShare = ref(false);
+const targets = computed(() => (report.value ? targetsMet(report.value.numbers, report.value.run_numbers) : null));
+
+function targetKey(met: boolean | null): string {
+  return met === null ? 'home.numTargetOpen' : met ? 'home.numTargetMet' : 'home.numTargetBelow';
+}
+
+async function copyNumbers() {
+  if (!report.value) return;
+  try {
+    await navigator.clipboard.writeText(report.value.share_text);
+    toasts.success(t('home.numShareCopied'));
+  } catch (e) {
+    toasts.error(String(e));
+  }
+}
 
 async function refresh() {
   if (!folder.value) {
@@ -213,6 +231,103 @@ onMounted(() => void refresh());
         <p v-if="report.all.secrets_removed > 0" class="trust__hint" data-trust="secrets">
           {{ t('home.trustSecrets', { n: report.all.secrets_removed }) }}
         </p>
+      </section>
+
+      <!-- How it is going, as counts -->
+      <section v-if="report.numbers && targets" class="trust__section" aria-labelledby="trust-numbers" data-testid="trust-numbers">
+        <h2 id="trust-numbers" class="trust__h2">{{ t('home.trustNumbersHeading') }}</h2>
+        <p class="trust__calm">{{ t('home.trustNumbersIntro') }}</p>
+        <ul class="trust__list">
+          <li class="trust__list-row" data-number="found">
+            <span class="trust__line">{{
+              t('home.numFound', {
+                found: report.numbers.agent_found,
+                kept: report.numbers.kept,
+                let_go: report.numbers.let_go,
+                wrong: report.numbers.wrong,
+                open: report.numbers.not_judged,
+              })
+            }}</span>
+          </li>
+          <li class="trust__list-row" data-number="right">
+            <span class="trust__line">{{
+              report.numbers.precision === undefined
+                ? t('home.numRightNone')
+                : t('home.numRight', { pct: percent(report.numbers.precision) })
+            }}</span>
+            <span class="trust__chip" :class="{ 'trust__chip--warn': targets.right === false }">
+              {{ t('home.numTarget', { t: '90%' }) }} · {{ t(targetKey(targets.right)) }}
+            </span>
+          </li>
+          <li class="trust__list-row" data-number="proposals">
+            <span class="trust__line">{{
+              t('home.numProposals', {
+                total: report.numbers.proposals_accepted + report.numbers.proposals_dismissed + report.numbers.proposals_waiting,
+                accepted: report.numbers.proposals_accepted,
+                dismissed: report.numbers.proposals_dismissed,
+                waiting: report.numbers.proposals_waiting,
+              })
+            }}</span>
+            <span class="trust__chip" :class="{ 'trust__chip--warn': targets.proposals === false }">
+              {{ t('home.numTarget', { t: '25%' }) }} · {{ t(targetKey(targets.proposals)) }}
+            </span>
+          </li>
+          <li class="trust__list-row" data-number="briefs">
+            <span class="trust__line">
+              {{ t('home.numBriefs', { briefs: report.numbers.briefs, days: report.numbers.brief_days_lately }) }}
+              {{
+                report.numbers.brief_rating === undefined
+                  ? t('home.numRatingNone')
+                  : t('home.numRating', { avg: report.numbers.brief_rating, n: report.numbers.briefs_rated })
+              }}
+            </span>
+            <span class="trust__chip" :class="{ 'trust__chip--warn': targets.rating === false }">
+              {{ t('home.numTarget', { t: '4+' }) }} · {{ t(targetKey(targets.rating)) }}
+            </span>
+          </li>
+          <li class="trust__list-row" data-number="first">
+            <span class="trust__line">{{
+              report.run_numbers.minutes_to_first_brief === null
+                ? t('home.numFirstNone')
+                : t('home.numFirst', { m: report.run_numbers.minutes_to_first_brief })
+            }}</span>
+            <span class="trust__chip" :class="{ 'trust__chip--warn': targets.first === false }">
+              {{ t('home.numTarget', { t: '10 min' }) }} · {{ t(targetKey(targets.first)) }}
+            </span>
+          </li>
+          <li class="trust__list-row" data-number="habit">
+            <span class="trust__line">{{
+              t('home.numHabit', {
+                reviews: report.numbers.weekly_reviews,
+                sent: report.numbers.follow_ups_sent,
+                acted: report.numbers.opportunities_acted,
+                found: report.numbers.opportunities_found,
+              })
+            }}</span>
+          </li>
+          <li class="trust__list-row" data-number="runs">
+            <span class="trust__line">{{
+              t('home.numRuns', {
+                runs: report.run_numbers.runs,
+                stopped: report.run_numbers.stopped,
+                failed: report.run_numbers.failed,
+                undone: report.run_numbers.undone,
+              })
+            }}</span>
+          </li>
+        </ul>
+        <div class="trust__row">
+          <button class="trust__btn" type="button" data-number="show" @click="showShare = !showShare">
+            {{ t(showShare ? 'home.numShareHide' : 'home.numShareShow') }}
+          </button>
+        </div>
+        <template v-if="showShare">
+          <p class="trust__hint">{{ t('home.numShareNote') }}</p>
+          <pre class="trust__share" data-number="text">{{ report.share_text }}</pre>
+          <div class="trust__row">
+            <button class="trust__btn" type="button" data-number="copy" @click="copyNumbers">{{ t('home.numShareCopy') }}</button>
+          </div>
+        </template>
       </section>
 
       <!-- Tools outside the app that agents may use -->
@@ -419,6 +534,19 @@ onMounted(() => void refresh());
   border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text-muted);
+}
+.trust__share {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }
 .trust__chip--warn {
   color: var(--text);

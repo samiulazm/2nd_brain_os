@@ -12,5 +12,12 @@
  */
 export const BRAND_NAME = 'Prodigy Brain';
 
+/**
+ * Where Prodigy Brain's own releases are published, as `owner/name` on
+ * GitHub. Used only by the "Check for updates" button in About, which asks
+ * when the user clicks and never by itself.
+ */
+export const OWN_REPO = 'samiulazm/2nd_brain_os';
+
 /** When false, no code path contacts the upstream author's hosted services. */
 export const UPSTREAM_SERVICES_ENABLED = false;

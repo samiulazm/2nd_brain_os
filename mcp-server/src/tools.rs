@@ -1634,7 +1634,7 @@ impl SoloMdServer {
 impl ServerHandler for SoloMdServer {
     fn get_info(&self) -> ServerInfo {
         let implementation =
-            Implementation::new("solomd-mcp", env!("CARGO_PKG_VERSION")).with_title("SoloMD Vault");
+            Implementation::new("prodigy-brain", env!("CARGO_PKG_VERSION")).with_title("Prodigy Brain");
         let aliases: Vec<&str> = self
             .inner
             .workspaces

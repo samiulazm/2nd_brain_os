@@ -87,3 +87,28 @@ test('every sentence the page can choose has words, and none of them blames', ()
     assert.ok(!all.includes(banned), `the trust page must not say "${banned}"`);
   }
 });
+
+import { percent, targetsMet, type Numbers, type RunNumbers } from './trust';
+
+test('a target is met, missed, or not yet known', () => {
+  const none: Numbers = {
+    agent_found: 0, kept: 0, let_go: 0, wrong: 0, not_judged: 0,
+    proposals_accepted: 0, proposals_dismissed: 0, proposals_waiting: 0,
+    commitments_open: 0, commitments_closed: 0, opportunities_found: 0, opportunities_acted: 0,
+    follow_ups_sent: 0, goals: 0, people: 0, briefs: 0, brief_days_lately: 0, briefs_rated: 0, weekly_reviews: 0,
+  };
+  const runs: RunNumbers = { runs: 0, failed: 0, stopped: 0, undone: 0, minutes_to_first_brief: null };
+  // Nothing judged yet: nothing is called a miss.
+  assert.deepEqual(targetsMet(none, runs), { right: null, proposals: null, rating: null, first: null });
+  assert.deepEqual(
+    targetsMet({ ...none, precision: 0.9, proposals_accepted: 1, proposals_dismissed: 3, brief_rating: 4 }, { ...runs, minutes_to_first_brief: 9 }),
+    // 90% is the bar and counts; one accepted of four is 25%, which is not above it; 4 is not above 4.
+    { right: true, proposals: false, rating: false, first: true },
+  );
+  assert.deepEqual(
+    targetsMet({ ...none, precision: 0.89, proposals_accepted: 2, proposals_dismissed: 3, brief_rating: 4.3 }, { ...runs, minutes_to_first_brief: 10 }),
+    { right: false, proposals: true, rating: true, first: false },
+  );
+  assert.equal(percent(0.67), '67%');
+  assert.equal(percent(1), '100%');
+});

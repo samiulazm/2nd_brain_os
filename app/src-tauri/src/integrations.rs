@@ -389,9 +389,22 @@ const AI_CLIENTS: &[(&str, &str)] = &[
 /// carries per-project history, so any user who has opened a folder with
 /// "solomd" in its path would otherwise read as "already configured". Falls
 /// back to the substring check only when the file doesn't parse as JSON.
+/// The name this app's MCP server is listed under in another AI app.
+const SERVER_KEY: &str = "prodigy-brain";
+/// The name it was listed under before the rename. An entry under it is the
+/// same server: it counts as installed, and it is replaced, not doubled.
+const OLD_SERVER_KEY: &str = "solomd";
+
+fn is_our_key(name: &str) -> bool {
+    name == SERVER_KEY || name == OLD_SERVER_KEY
+}
+
 fn config_has_solomd(client_id: &str, raw: &str) -> bool {
     let Ok(v) = serde_json::from_str::<JsonValue>(raw) else {
-        return raw.contains("solomd");
+        return raw.contains(SERVER_KEY) || raw.contains(OLD_SERVER_KEY);
+    };
+    let in_map = |map: Option<&JsonValue>| {
+        map.and_then(|m| m.as_object()).is_some_and(|m| m.keys().any(|k| is_our_key(k)))
     };
     match client_id {
         "continue" => v
@@ -399,15 +412,12 @@ fn config_has_solomd(client_id: &str, raw: &str) -> bool {
             .and_then(|m| m.as_array())
             .map(|list| {
                 list.iter()
-                    .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("solomd"))
+                    .any(|e| e.get("name").and_then(|n| n.as_str()).is_some_and(is_our_key))
             })
             .unwrap_or(false),
-        "zed" => v
-            .get("context_servers")
-            .and_then(|m| m.get("solomd"))
-            .is_some(),
+        "zed" => in_map(v.get("context_servers")),
         // claude-desktop / claude-code / cursor / cline
-        _ => v.get("mcpServers").and_then(|m| m.get("solomd")).is_some(),
+        _ => in_map(v.get("mcpServers")),
     }
 }
 
@@ -516,7 +526,7 @@ fn build_solomd_entry(client_id: &str, mcp_path: &str, args: &[String]) -> JsonV
             ]
         }),
         "continue" => json!({
-            "name": "solomd",
+            "name": SERVER_KEY,
             "command": mcp_path,
             "args": args
         }),
@@ -544,7 +554,8 @@ fn splice_solomd_entry(
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or("mcpServers is not a JSON object")?;
-            servers.insert("solomd".to_string(), entry);
+            servers.remove(OLD_SERVER_KEY);
+            servers.insert(SERVER_KEY.to_string(), entry);
         }
         "cline" => {
             let map = config
@@ -555,7 +566,8 @@ fn splice_solomd_entry(
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or("mcpServers is not a JSON object")?;
-            servers.insert("solomd".to_string(), entry);
+            servers.remove(OLD_SERVER_KEY);
+            servers.insert(SERVER_KEY.to_string(), entry);
         }
         "continue" => {
             let map = config
@@ -566,15 +578,9 @@ fn splice_solomd_entry(
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .ok_or("mcp is not a JSON array")?;
-            // Replace existing solomd entry if present; otherwise append.
-            if let Some(existing) = list
-                .iter_mut()
-                .find(|e| e.get("name").and_then(|n| n.as_str()) == Some("solomd"))
-            {
-                *existing = entry;
-            } else {
-                list.push(entry);
-            }
+            // One entry for this server, whatever name an earlier one had.
+            list.retain(|e| !e.get("name").and_then(|n| n.as_str()).is_some_and(is_our_key));
+            list.push(entry);
         }
         "zed" => {
             let map = config
@@ -585,7 +591,8 @@ fn splice_solomd_entry(
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or("context_servers is not a JSON object")?;
-            servers.insert("solomd".to_string(), entry);
+            servers.remove(OLD_SERVER_KEY);
+            servers.insert(SERVER_KEY.to_string(), entry);
         }
         _ => return Err(format!("unknown client_id: {client_id}")),
     }
@@ -620,7 +627,7 @@ pub fn inject_mcp(
             .collect::<Vec<_>>()
             .join(", ");
         let cmd_toml = serde_json::to_string(&mcp_path).unwrap_or_else(|_| format!("\"{mcp_path}\""));
-        let block = format!("\n[mcp_servers.solomd]\ncommand = {cmd_toml}\nargs = [{args_toml}]\n");
+        let block = format!("\n[mcp_servers.{SERVER_KEY}]\ncommand = {cmd_toml}\nargs = [{args_toml}]\n");
         let next = format!("{}{block}", cleaned.trim_end());
         std::fs::write(&config_path, next).map_err(|e| format!("write {}: {e}", config_path.display()))?;
         return Ok(config_path.to_string_lossy().to_string());
@@ -638,7 +645,7 @@ fn remove_codex_toml_block(raw: &str) -> String {
     let mut skipping = false;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed == "[mcp_servers.solomd]" {
+        if trimmed == format!("[mcp_servers.{SERVER_KEY}]") || trimmed == format!("[mcp_servers.{OLD_SERVER_KEY}]") {
             skipping = true;
             continue;
         }
@@ -675,12 +682,13 @@ pub fn remove_mcp(app: AppHandle, client_id: String) -> Result<(), String> {
                 .get_mut("mcpServers")
                 .and_then(|v| v.as_object_mut())
             {
-                servers.remove("solomd");
+                servers.remove(SERVER_KEY);
+                servers.remove(OLD_SERVER_KEY);
             }
         }
         "continue" => {
             if let Some(list) = config.get_mut("mcp").and_then(|v| v.as_array_mut()) {
-                list.retain(|e| e.get("name").and_then(|n| n.as_str()) != Some("solomd"));
+                list.retain(|e| !e.get("name").and_then(|n| n.as_str()).is_some_and(is_our_key));
             }
         }
         "zed" => {
@@ -688,7 +696,8 @@ pub fn remove_mcp(app: AppHandle, client_id: String) -> Result<(), String> {
                 .get_mut("context_servers")
                 .and_then(|v| v.as_object_mut())
             {
-                servers.remove("solomd");
+                servers.remove(SERVER_KEY);
+                servers.remove(OLD_SERVER_KEY);
             }
         }
         _ => return Err(format!("unknown client_id: {client_id}")),
@@ -713,7 +722,7 @@ mod tests {
         let mut c = json!({});
         let entry = json!({ "command": "/bin/solomd-mcp", "args": ["--workspace", "/notes"] });
         splice_solomd_entry("claude-desktop", &mut c, entry.clone()).unwrap();
-        assert_eq!(c["mcpServers"]["solomd"], entry);
+        assert_eq!(c["mcpServers"]["prodigy-brain"], entry);
     }
 
     #[test]
@@ -726,7 +735,7 @@ mod tests {
         });
         let entry = json!({ "command": "/bin/solomd-mcp", "args": [] });
         splice_solomd_entry("claude-desktop", &mut c, entry.clone()).unwrap();
-        assert_eq!(c["mcpServers"]["solomd"], entry);
+        assert_eq!(c["mcpServers"]["prodigy-brain"], entry);
         assert!(c["mcpServers"]["other"].is_object());
         assert_eq!(c["globalShortcut"], "Cmd+Shift+J");
     }
@@ -739,11 +748,12 @@ mod tests {
                 { "name": "other", "command": "/bin/other", "args": [] }
             ]
         });
-        let entry = json!({ "name": "solomd", "command": "/new/path", "args": ["--allow-write"] });
+        let entry = json!({ "name": "prodigy-brain", "command": "/new/path", "args": ["--allow-write"] });
         splice_solomd_entry("continue", &mut c, entry.clone()).unwrap();
         let arr = c["mcp"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
-        let solomd = arr.iter().find(|e| e["name"] == "solomd").unwrap();
+        assert!(!arr.iter().any(|e| e["name"] == "solomd"), "the entry under the old name is replaced");
+        let solomd = arr.iter().find(|e| e["name"] == "prodigy-brain").unwrap();
         assert_eq!(solomd["command"], "/new/path");
     }
 
@@ -755,7 +765,7 @@ mod tests {
             "settings": {}
         });
         splice_solomd_entry("zed", &mut c, entry.clone()).unwrap();
-        assert_eq!(c["context_servers"]["solomd"], entry);
+        assert_eq!(c["context_servers"]["prodigy-brain"], entry);
     }
 
     #[test]
@@ -790,5 +800,23 @@ mod tests {
     fn detect_falls_back_to_substring_on_unparseable_config() {
         assert!(config_has_solomd("claude-code", "{ not json — solomd"));
         assert!(!config_has_solomd("claude-code", "{ not json"));
+    }
+
+    #[test]
+    fn the_server_is_listed_once_under_the_new_name() {
+        // A config written before the rename: the old entry is the same server.
+        let mut c = json!({ "mcpServers": { "solomd": { "command": "/old/solomd-mcp" }, "other": { "command": "x" } } });
+        assert!(config_has_solomd("claude-desktop", &c.to_string()));
+        let entry = json!({ "command": "/bin/solomd-mcp", "args": [] });
+        splice_solomd_entry("claude-desktop", &mut c, entry.clone()).unwrap();
+        assert_eq!(c["mcpServers"]["prodigy-brain"], entry);
+        assert!(c["mcpServers"].get("solomd").is_none(), "{c}");
+        assert_eq!(c["mcpServers"]["other"]["command"], "x");
+        assert!(config_has_solomd("claude-desktop", &c.to_string()));
+        assert!(config_has_solomd("zed", r#"{"context_servers":{"prodigy-brain":{}}}"#));
+        assert!(config_has_solomd("continue", r#"{"mcp":[{"name":"prodigy-brain"}]}"#));
+        // Codex keeps TOML: either block is ours and is taken out.
+        let toml = "[other]\nx = 1\n[mcp_servers.solomd]\ncommand = \"a\"\n[mcp_servers.prodigy-brain]\ncommand = \"b\"\n[last]\ny = 2";
+        assert_eq!(remove_codex_toml_block(toml), "[other]\nx = 1\n[last]\ny = 2");
     }
 }
