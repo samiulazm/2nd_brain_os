@@ -6,6 +6,8 @@
  * decides how a fact is worded.
  */
 
+import type { OutsideUse } from './outside';
+
 export interface TrustRun {
   run_id: string;
   /** `recipe` (an agent) or `panel` (a chat). */
@@ -28,6 +30,8 @@ export interface TrustRun {
   notes_sent: string[];
   secrets_removed: number;
   stopped_by: string | null;
+  /** Outside tools the run called (`mcp__server__tool`), one entry per call. */
+  outside_calls: string[];
   wrote: string[];
   undone: boolean;
   can_undo: boolean;
@@ -63,6 +67,8 @@ export interface TrustReport {
   week: Totals;
   all: Totals;
   destinations: Destination[];
+  /** Servers outside the app that agents called. */
+  outside: OutsideUse[];
   privacy: PrivacySummary;
 }
 

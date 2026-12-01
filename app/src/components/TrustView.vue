@@ -24,6 +24,8 @@ import { useFiles } from '../composables/useFiles';
 import { useTrustView } from '../composables/useTrustView';
 import { useI18n } from '../i18n';
 import { absolutePath, costText, tokensText } from '../lib/home';
+import { outsideSummary } from '../lib/outside';
+import OutsideTools from './OutsideTools.vue';
 import {
   TRUST_FIRST,
   durationText,
@@ -213,6 +215,9 @@ onMounted(() => void refresh());
         </p>
       </section>
 
+      <!-- Tools outside the app that agents may use -->
+      <OutsideTools :used="report.outside ?? []" />
+
       <!-- 2. Kept away from AI -->
       <section class="trust__section" aria-labelledby="trust-private" data-testid="trust-private">
         <h2 id="trust-private" class="trust__h2">{{ t('home.trustPrivacyHeading') }}</h2>
@@ -280,6 +285,9 @@ onMounted(() => void refresh());
           </ul>
           <p v-if="run.secrets_removed > 0" class="trust__hint" data-trust="removed">
             {{ t('home.trustRemoved', { n: run.secrets_removed }) }}
+          </p>
+          <p v-if="run.outside_calls?.length" class="trust__line" data-trust="outside">
+            {{ t('home.trustOutsideRun', { list: outsideSummary(run.outside_calls) }) }}
           </p>
 
           <template v-if="run.wrote.length">

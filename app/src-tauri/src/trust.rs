@@ -42,6 +42,8 @@ pub struct TrustRun {
     pub notes_sent: Vec<String>,
     pub secrets_removed: u64,
     pub stopped_by: Option<String>,
+    /// Outside tools the run called, one entry per call.
+    pub outside_calls: Vec<String>,
     /// Notes the run created or changed.
     pub wrote: Vec<String>,
     pub undone: bool,
@@ -70,6 +72,19 @@ pub struct Destination {
     pub cost_usd: f64,
 }
 
+/// A server the user connected, and how much agents used it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutsideUse {
+    pub server: String,
+    pub calls: usize,
+    pub runs: usize,
+}
+
+/// The server in `mcp__server__tool`.
+fn outside_server(id: &str) -> Option<&str> {
+    id.strip_prefix(super::mcp_client::PREFIX)?.split_once("__").map(|(server, _)| server)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TrustReport {
     pub runs: Vec<TrustRun>,
@@ -78,6 +93,8 @@ pub struct TrustReport {
     pub week: Totals,
     pub all: Totals,
     pub destinations: Vec<Destination>,
+    /// Servers outside the app that agents called, most used first.
+    pub outside: Vec<OutsideUse>,
     pub privacy: brain_core::privacy::Summary,
 }
 
@@ -114,6 +131,7 @@ fn run_of(workspace: &Path, meta: &RunMeta) -> TrustRun {
         notes_sent: meta.notes_sent.clone(),
         secrets_removed: meta.secrets_removed,
         stopped_by: meta.stopped_by.clone(),
+        outside_calls: meta.outside_calls.clone(),
         can_undo: zone && meta.status == "ok" && !undone && !journal.is_empty(),
         wrote,
         undone: undone || meta.status == "undone",
@@ -165,12 +183,32 @@ pub fn report_from(workspace: &Path, metas: &[RunMeta], now: i64) -> TrustReport
     }
     destinations.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.model.cmp(&b.model)));
 
+    let mut outside: Vec<OutsideUse> = Vec::new();
+    for r in metas {
+        let mut in_this_run: BTreeSet<&str> = BTreeSet::new();
+        for server in r.outside_calls.iter().filter_map(|c| outside_server(c)) {
+            let at = match outside.iter().position(|o| o.server == server) {
+                Some(i) => i,
+                None => {
+                    outside.push(OutsideUse { server: server.to_string(), calls: 0, runs: 0 });
+                    outside.len() - 1
+                }
+            };
+            outside[at].calls += 1;
+            if in_this_run.insert(server) {
+                outside[at].runs += 1;
+            }
+        }
+    }
+    outside.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.server.cmp(&b.server)));
+
     TrustReport {
         runs: metas.iter().take(RUNS_SHOWN).map(|m| run_of(workspace, m)).collect(),
         more: metas.len().saturating_sub(RUNS_SHOWN),
         week: totals(metas.iter().filter(|r| now - r.started_at <= WEEK_SECS)),
         all: totals(metas.iter()),
         destinations,
+        outside,
         privacy: brain_core::privacy::summary(workspace),
     }
 }
@@ -221,7 +259,27 @@ mod tests {
             notes_sent: notes.iter().map(|n| n.to_string()).collect(),
             secrets_removed: 1,
             stopped_by: None,
+            outside_calls: Vec::new(),
         }
+    }
+
+    #[test]
+    fn outside_tools_that_were_called_are_counted_by_server() {
+        let ws = std::env::temp_dir().join(format!("prodigy-trust-outside-{}", std::process::id()));
+        let mut a = run("a", 0, "gpt", &[], true);
+        a.outside_calls = vec!["mcp__notes2__search".into(), "mcp__notes2__fetch".into(), "mcp__wiki__find".into()];
+        let mut b = run("b", 1, "gpt", &[], true);
+        b.outside_calls = vec!["mcp__notes2__search".into(), "not-an-outside-tool".into()];
+        let report = report_from(&ws, &[a, b, run("c", 2, "gpt", &[], true)], NOW);
+        assert_eq!(
+            report.outside,
+            vec![
+                OutsideUse { server: "notes2".into(), calls: 3, runs: 2 },
+                OutsideUse { server: "wiki".into(), calls: 1, runs: 1 },
+            ]
+        );
+        assert_eq!(report.runs[0].outside_calls.len(), 3);
+        assert!(report.runs[2].outside_calls.is_empty());
     }
 
     #[test]

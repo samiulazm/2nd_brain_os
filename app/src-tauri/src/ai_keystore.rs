@@ -111,6 +111,11 @@ pub fn prime_config_dir(app: &AppHandle) {
     }
 }
 
+/// The app's own settings folder, for modules that keep a file there.
+pub fn config_dir() -> Option<PathBuf> {
+    current_config_dir()
+}
+
 fn current_config_dir() -> Option<PathBuf> {
     if let Ok(g) = CONFIG_DIR.lock() {
         if let Some(p) = g.clone() {

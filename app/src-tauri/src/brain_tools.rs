@@ -1245,6 +1245,9 @@ mod tests {
             // Mail comes in when the user hands it over. No agent reads a
             // file from outside the vault.
             "brain_import_mail", "import_mail", "brain_mail_sweep", "read_file", "import_file",
+            // Which outside tools exist and which are allowed is set by the
+            // user in the app, never by an agent.
+            "outside_tools_allow", "outside_tools_save", "outside_tools_connect", "outside_tools_set_mode", "outside_tools_set_secret",
             // The calendar address is the user's to give and to take away.
             "calendar_set_feed", "calendar_remove", "calendar_status",
         ] {

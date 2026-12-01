@@ -83,6 +83,9 @@ pub struct OutboundLog {
     pub secrets_removed: u64,
     /// Set when a time or cost limit ended the run.
     pub stopped_by: Option<String>,
+    /// Outside tools the run called (`mcp__server__tool`), one entry per call.
+    #[serde(default)]
+    pub outside: Vec<String>,
 }
 
 impl OutboundLog {
@@ -101,6 +104,14 @@ impl RunHandle {
             }
         }
         log.secrets_removed += secrets_removed as u64;
+    }
+
+    /// The run called a tool outside the app.
+    pub fn record_outside(&self, tool: &str) {
+        let mut log = self.outbound.lock().unwrap();
+        if log.outside.len() < OutboundLog::MAX_NOTES {
+            log.outside.push(tool.to_string());
+        }
     }
 
     /// A limit ended the run.
@@ -472,6 +483,9 @@ impl RunHandle {
                 map.insert("notes_sent".to_string(), json!(log.notes));
             }
             map.insert("secrets_removed".to_string(), json!(log.secrets_removed));
+            if !log.outside.is_empty() {
+                map.insert("outside_calls".to_string(), json!(log.outside));
+            }
             map.insert("sent_recorded".to_string(), json!(true));
             map.insert("ended_at".to_string(), Value::from(unix_secs_now()));
             map.insert(
@@ -585,6 +599,7 @@ mod tests {
             notes_sent: Vec::new(),
             secrets_removed: 0,
             stopped_by: None,
+            outside_calls: Vec::new(),
         };
         h.finalize(&meta).expect("finalize must survive a removed run dir");
 
@@ -797,6 +812,9 @@ pub struct RunMeta {
     /// The time or cost limit that ended the run, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<String>,
+    /// Outside tools the run called (`mcp__server__tool`), one entry per call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside_calls: Vec<String>,
 }
 
 impl RunHandle {

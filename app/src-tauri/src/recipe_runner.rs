@@ -856,6 +856,7 @@ pub async fn run_recipe(
         notes_sent: Vec::new(),
         secrets_removed: 0,
         stopped_by: None,
+        outside_calls: Vec::new(),
     };
 
     // Cooldown slot is freed automatically by `_cooldown_guard` if we
@@ -1247,6 +1248,7 @@ pub fn prepare_run(
         notes_sent: Vec::new(),
         secrets_removed: 0,
         stopped_by: None,
+        outside_calls: Vec::new(),
     };
     let handle = RunHandle::create(workspace, &run_id, meta.clone())?;
     handle.emit_run_started(&meta)?;
@@ -1576,6 +1578,7 @@ async fn run_recipe_chat_loop(
         m.notes_sent = sent_log.notes.clone();
         m.secrets_removed = sent_log.secrets_removed;
         m.stopped_by = sent_log.stopped_by.clone();
+        m.outside_calls = sent_log.outside.clone();
     }
     // A run a limit stopped is not a finished run: it ends as an error
     // that says why, and the note it was reading stays pending.

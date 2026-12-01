@@ -143,6 +143,9 @@ mod on_change;
 mod outbound;
 #[path = "calendar.rs"]
 mod calendar;
+// Prodigy Brain — outside tools: the app as an MCP client.
+#[path = "mcp_client.rs"]
+mod mcp_client;
 #[path = "on_change_runner.rs"]
 mod on_change_runner;
 // Prodigy Brain — background presence: settings and quiet hours, then the
@@ -964,6 +967,13 @@ pub fn run_with(initial_file: Option<String>) {
             calendar::calendar_status,
             calendar::calendar_set_feed,
             calendar::calendar_remove,
+            mcp_client::outside_tools_list,
+            mcp_client::outside_tools_save,
+            mcp_client::outside_tools_connect,
+            mcp_client::outside_tools_remove,
+            mcp_client::outside_tools_allow,
+            mcp_client::outside_tools_set_mode,
+            mcp_client::outside_tools_set_secret,
             trust::trust_report,
             presence_tray::presence_get,
             presence_tray::presence_set,

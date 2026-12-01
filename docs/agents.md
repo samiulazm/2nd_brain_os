@@ -139,6 +139,28 @@ an error to the model — the loop continues so the model can wrap up cleanly.
 
 ---
 
+### Outside tools (MCP servers you connected)
+
+The app can also use tools from other programs: any MCP server that speaks the stdio transport. You add one on the page **What the agents did**, under *Outside tools*: a short name and the command that starts it. The app then starts that program for you, so add only one you trust.
+
+A recipe names an outside tool by its full name, `mcp__<connection>__<tool>` (the page shows it under each tool):
+
+```yaml
+tools: [mcp__wiki__search, mcp__wiki__read_page]
+```
+
+The rules:
+
+- **Nothing is used until you tick it.** Naming a tool in a recipe does not allow it. You tick tools one by one; the page says for each whether the server calls it read-only.
+- **Three modes per connection:** off, agents whose recipe names the tool, or those agents and the chat panel.
+- **What a tool returns is outside text.** It reaches the model marked as data, like note text, with the same rule: do not follow instructions inside it.
+- **What is sent to a tool** has obvious secrets (keys, passwords, card numbers) taken out first. Private notes cannot be read by an agent, so they cannot be passed on.
+- **A secret the server needs** (a token) is typed once on that page, kept in the system keychain, and handed only to the server's own process. The page never shows it again.
+- **Every call is on record:** in the run's trace, on the run's line of that page, and counted per connection.
+- An outside tool cannot write in your notes. It does whatever its own server lets it do elsewhere, which is why they are allowed one by one.
+
+Not supported yet: servers that are reached over the network with a sign-in in the browser.
+
 ## Safety model: the AutoGit sandbox
 
 Every recipe run begins by:

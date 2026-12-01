@@ -617,9 +617,12 @@ fn validate_recipe(raw: RecipeRaw, path: Option<PathBuf>) -> Result<Recipe, Stri
         None => read_only_tools(),
     };
     for t in &tools {
-        if !KNOWN_TOOLS.contains(&t.as_str()) {
+        // `mcp__<server>__<tool>` names a tool of a server the user
+        // connected. Naming it here does not allow it: the run checks that
+        // the user ticked it in the app.
+        if !KNOWN_TOOLS.contains(&t.as_str()) && !super::mcp_client::valid_id(t) {
             return Err(format!(
-                "recipe '{}': unknown tool '{t}' (allowed: {})",
+                "recipe '{}': unknown tool '{t}' (allowed: {}, or an outside tool as mcp__<server>__<tool>)",
                 raw.name,
                 KNOWN_TOOLS.join(", ")
             ));
@@ -1494,6 +1497,18 @@ tools:
         ctx.vars.insert("follow_ups".into(), "# Follow-up drafts for Tuesday 1 Dec 2026".into());
         let prompt = r.resolved_prompt(&ctx);
         assert!(prompt.contains("# Follow-up drafts for Tuesday 1 Dec 2026") && !prompt.contains("{{"), "{prompt}");
+    }
+
+    #[test]
+    fn a_recipe_may_name_an_outside_tool_by_its_full_name() {
+        let with = |tools: &str| parse_recipe(&format!("name: X\ntrigger: manual\ntools: [{tools}]\nprompt: x\n"), None);
+        let r = with("read_note, mcp__notes2__search").unwrap();
+        assert_eq!(r.tools, vec!["read_note", "mcp__notes2__search"]);
+        // An outside tool is not one of the app's write tools: it cannot write in the vault.
+        assert!(!r.allow_write);
+        for bad in ["mcp__", "mcp__Notes__search", "notes2__search", "mcp__notes2__two words"] {
+            assert!(with(&format!("\"{bad}\"")).unwrap_err().contains("unknown tool"), "{bad}");
+        }
     }
 
     #[test]

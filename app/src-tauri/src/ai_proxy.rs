@@ -1969,15 +1969,45 @@ struct TurnOutcome {
 /// because the model said so.
 fn permitted_tool_names(req: &ChatRequest) -> Vec<String> {
     let allow_write = req.allow_write.unwrap_or(false);
-    let names: Vec<String> = match &req.tools {
+    // A request that names no tools is the chat panel.
+    let in_chat = req.tools.is_none();
+    let outside = super::mcp_client::load();
+    let mut names: Vec<String> = match &req.tools {
         Some(v) => v.clone(),
         None if allow_write => agent_tools::all_tools().iter().map(|s| s.to_string()).collect(),
         None => agent_tools::READ_TOOLS.iter().map(|s| s.to_string()).collect(),
     };
+    if in_chat {
+        names.extend(outside.offered_in_chat());
+    }
     names
         .into_iter()
-        .filter(|n| allow_write || !agent_tools::is_write_tool(n))
+        .filter(|n| {
+            if super::mcp_client::is_outside(n) {
+                // An outside tool is never offered because a recipe or a
+                // model names it: the user must have ticked it in the app.
+                outside.is_offered(n, in_chat)
+            } else {
+                allow_write || !agent_tools::is_write_tool(n)
+            }
+        })
         .collect()
+}
+
+/// What a model is told about a tool: one of the app's own, or an outside
+/// tool the user connected.
+fn describe_tool(name: &str) -> Option<(String, Value)> {
+    agent_tools::tool_descriptor(name)
+        .map(|(desc, schema)| (desc.to_string(), schema))
+        .or_else(|| super::mcp_client::load().descriptor(name))
+}
+
+/// Run an outside tool off the async runtime: it talks to another process.
+async fn call_outside(name: &str, args: &Value, in_chat: bool) -> Result<Value, String> {
+    let (id, args) = (name.to_string(), args.clone());
+    tauri::async_runtime::spawn_blocking(move || super::mcp_client::call(&id, &args, in_chat))
+        .await
+        .map_err(|e| format!("outside tool: {e}"))?
 }
 
 /// Build the Anthropic-flavored `tools: [...]` array from the requested
@@ -1994,7 +2024,7 @@ fn build_anthropic_tools(req: &ChatRequest) -> Value {
     let arr: Vec<Value> = names
         .iter()
         .filter_map(|n| {
-            agent_tools::tool_descriptor(n).map(|(desc, schema)| {
+            describe_tool(n).map(|(desc, schema)| {
                 serde_json::json!({
                     "name": n,
                     "description": desc,
@@ -2020,7 +2050,7 @@ fn build_openai_tools(req: &ChatRequest) -> Value {
     let arr: Vec<Value> = names
         .iter()
         .filter_map(|n| {
-            agent_tools::tool_descriptor(n).map(|(desc, schema)| {
+            describe_tool(n).map(|(desc, schema)| {
                 serde_json::json!({
                     "type": "function",
                     "function": {
@@ -2228,6 +2258,16 @@ pub async fn run_chat_anthropic_loop(
                 _ if !permitted.iter().any(|n| n == name) => {
                     let err = format!("tool `{name}` is not available in this run");
                     (Value::String(err.clone()), Some(err))
+                }
+                // A tool of a server the user connected: it needs no vault.
+                _ if super::mcp_client::is_outside(name) => {
+                    if let Some(rh) = &run_handle {
+                        rh.record_outside(name);
+                    }
+                    match call_outside(name, args, req.tools.is_none()).await {
+                        Ok(v) => (v, None),
+                        Err(e) => (Value::String(e.clone()), Some(e)),
+                    }
                 }
                 Some(ws) => match agent_tools::dispatch_tool(app, ws, name, args.clone()).await {
                     Ok(v) => (v, None),
@@ -2718,6 +2758,16 @@ pub async fn run_chat_openai_loop(
                 _ if !permitted.iter().any(|n| n == name) => {
                     let err = format!("tool `{name}` is not available in this run");
                     (Value::String(err.clone()), Some(err))
+                }
+                // A tool of a server the user connected: it needs no vault.
+                _ if super::mcp_client::is_outside(name) => {
+                    if let Some(rh) = &run_handle {
+                        rh.record_outside(name);
+                    }
+                    match call_outside(name, args, req.tools.is_none()).await {
+                        Ok(v) => (v, None),
+                        Err(e) => (Value::String(e.clone()), Some(e)),
+                    }
                 }
                 Some(ws) => match agent_tools::dispatch_tool(app, ws, name, args.clone()).await {
                     Ok(v) => (v, None),

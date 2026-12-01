@@ -114,6 +114,7 @@ pub mod recipe_runner;
 pub mod on_change;
 pub mod outbound;
 pub mod calendar;
+pub mod mcp_client;
 // Prodigy Brain — background presence, the part with no desktop in it. The
 // tray half (presence_tray.rs) is desktop only and lives in runner.rs.
 pub mod presence;
@@ -516,6 +517,13 @@ pub fn run() {
             calendar::calendar_status,
             calendar::calendar_set_feed,
             calendar::calendar_remove,
+            mcp_client::outside_tools_list,
+            mcp_client::outside_tools_save,
+            mcp_client::outside_tools_connect,
+            mcp_client::outside_tools_remove,
+            mcp_client::outside_tools_allow,
+            mcp_client::outside_tools_set_mode,
+            mcp_client::outside_tools_set_secret,
             trust::trust_report,
             agent_trace::agent_trace_read,
             agent_trace::agent_trace_list,
