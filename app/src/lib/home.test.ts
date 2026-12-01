@@ -6,6 +6,7 @@ import {
   HOME_PEOPLE,
   calendarDays,
   looksLikeFeedAddress,
+  mailImportMessage,
   peopleOnHome,
   personCounts,
   type BriefEvent,
@@ -206,6 +207,11 @@ test('the calendar, people and follow-ups are shaped for Home', () => {
     { key: 'home.peoplePast', n: 1 },
   ]);
   assert.deepEqual(personCounts(person('Ben', 0, 2)), [{ key: 'home.peopleTheyOwe', n: 2 }]);
+
+  const mail = { added: [], already_there: 0, unreadable: 0, left_out: 0 };
+  assert.deepEqual(mailImportMessage({ ...mail, added: ['a.md', 'b.md'], already_there: 3 }), { key: 'home.mailAdded', n: 2, kind: 'success' });
+  assert.deepEqual(mailImportMessage({ ...mail, already_there: 3 }), { key: 'home.mailAlready', n: 3, kind: 'info' });
+  assert.deepEqual(mailImportMessage({ ...mail, unreadable: 1 }), { key: 'home.mailNothing', n: 1, kind: 'info' });
 
   // No answer sends anything: the user sent it, the other person did it, or not now.
   assert.deepEqual([...FOLLOW_UP_ANSWERS], ['sent', 'done', 'later']);

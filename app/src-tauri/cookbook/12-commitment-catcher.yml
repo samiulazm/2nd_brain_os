@@ -24,6 +24,13 @@ prompt: |
   Ignore vague intentions with no owner and no action, and anything
   already ticked off.
 
+  If the note is an email (under its title it says who sent it), the "I"
+  in it is the sender, not the user:
+    - what the sender says they will do is something they owe the user:
+      waiting: true, person: the sender;
+    - what the sender asks the user to do by a date is a commitment of
+      the user: person: the sender, confidence 0.6.
+
   Call list_open_loops once to see what is already recorded, and skip
   anything that is already there.
 

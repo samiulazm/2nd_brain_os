@@ -30,6 +30,7 @@ import { useHomeView } from '../composables/useHomeView';
 import { useTrustView } from '../composables/useTrustView';
 import { useI18n } from '../i18n';
 import HomeSetup from './HomeSetup.vue';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   HOME_ON_LAUNCH_KEY,
   STARTER_RECIPES,
@@ -44,6 +45,8 @@ import {
   FOLLOW_UP_ANSWERS,
   calendarDays,
   looksLikeFeedAddress,
+  mailImportMessage,
+  type MailImport,
   peopleOnHome,
   personCounts,
   type CalendarStatus,
@@ -104,6 +107,7 @@ const calendarForm = ref(false);
 const calendarAddress = ref('');
 const calendarBusy = ref(false);
 const calendarError = ref('');
+const importingMail = ref(false);
 // The vault scan.
 const scanPlan = ref<ScanPlan | null>(null);
 const scanSize = ref(0);
@@ -150,6 +154,10 @@ async function refresh() {
   }
   loading.value = true;
   try {
+    // Saved messages lying in the inbox folder become notes first, so the
+    // brief below already counts them.
+    const swept = await invoke<MailImport>('brain_mail_sweep', { workspace: folder.value }).catch(() => null);
+    if (swept && swept.added.length > 0) toasts.success(t('home.mailAdded', { n: swept.added.length }));
     const [b, r, s] = await Promise.all([
       brain<Brief>('get_daily_brief'),
       brain<{ review: ReviewItem[] }>('list_review_queue'),
@@ -356,6 +364,37 @@ async function answerGoal(goal: GoalQuestion, choice: GoalAnswer) {
   }
 }
 
+/** Pick saved emails or a mailbox export; each message becomes a note in the inbox. */
+async function addMail() {
+  if (!folder.value || importingMail.value) return;
+  let picked: string | string[] | null = null;
+  try {
+    picked = await openDialog({
+      multiple: true,
+      title: t('home.mailPick'),
+      filters: [{ name: t('home.mailFilter'), extensions: ['eml', 'mbox', 'mbx'] }],
+    });
+  } catch (e) {
+    toasts.error(String(e));
+    return;
+  }
+  const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+  if (paths.length === 0) return;
+  importingMail.value = true;
+  try {
+    const out = await invoke<MailImport>('brain_import_mail', { workspace: folder.value, paths });
+    const msg = mailImportMessage(out);
+    const text = t(msg.key, { n: msg.n });
+    if (msg.kind === 'success') toasts.success(text);
+    else toasts.info(text);
+    if (out.added.length > 0) await refresh();
+  } catch (e) {
+    toasts.error(String(e));
+  } finally {
+    importingMail.value = false;
+  }
+}
+
 /** Copy a draft so the user can paste it where they write to people. */
 async function copyDraft(item: FollowUp) {
   try {
@@ -479,9 +518,16 @@ watch(folder, () => {
   void checkWrite();
 });
 
+// Coming back to the app (for example after saving an email into the inbox
+// folder from a mail program): look for saved messages again.
+function onWindowFocus() {
+  if (folder.value && !loading.value) scheduleRefresh();
+}
+
 onMounted(async () => {
   void refresh();
   void checkWrite();
+  window.addEventListener('focus', onWindowFocus);
   try {
     unlistenIndex = await listen('solomd://index-updated', scheduleRefresh);
     unlistenScan = await listen<ScanStatus>('solomd://scan-progress', (e) => onScanProgress(e.payload));
@@ -492,6 +538,7 @@ onMounted(async () => {
   }
 });
 onBeforeUnmount(() => {
+  window.removeEventListener('focus', onWindowFocus);
   unlistenIndex?.();
   unlistenScan?.();
   if (refreshTimer) clearTimeout(refreshTimer);
@@ -722,6 +769,12 @@ onBeforeUnmount(() => {
             {{ t('home.captureSave') }}
           </button>
           <span class="home__hint">{{ t('home.captureHint') }}</span>
+        </div>
+        <div class="home__row">
+          <button class="home__btn" type="button" data-testid="home-add-mail" :disabled="importingMail" @click="addMail">
+            {{ t('home.mailAdd') }}
+          </button>
+          <span class="home__hint">{{ t('home.mailHint') }}</span>
         </div>
       </section>
 

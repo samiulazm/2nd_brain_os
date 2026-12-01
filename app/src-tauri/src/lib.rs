@@ -511,6 +511,8 @@ pub fn run() {
             brain_tools::brain_follow_up_mark,
             brain_tools::brain_people,
             brain_tools::brain_person_brief,
+            brain_tools::brain_import_mail,
+            brain_tools::brain_mail_sweep,
             calendar::calendar_status,
             calendar::calendar_set_feed,
             calendar::calendar_remove,

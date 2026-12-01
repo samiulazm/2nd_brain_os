@@ -412,6 +412,21 @@ export function personCounts(p: PersonSummary): { key: string; n: number }[] {
   return out;
 }
 
+/** What an import of saved mail did (brain_import_mail, brain_mail_sweep). */
+export interface MailImport {
+  added: string[];
+  already_there: number;
+  unreadable: number;
+  left_out: number;
+}
+
+/** What to tell the user after an import, as a translation key and its numbers. */
+export function mailImportMessage(m: MailImport): { key: string; n: number; kind: 'success' | 'info' } {
+  if (m.added.length > 0) return { key: 'home.mailAdded', n: m.added.length, kind: 'success' };
+  if (m.already_there > 0) return { key: 'home.mailAlready', n: m.already_there, kind: 'info' };
+  return { key: 'home.mailNothing', n: m.unreadable, kind: 'info' };
+}
+
 /** One calendar event, as the app holds it. */
 export interface CalendarEvent {
   day: number;

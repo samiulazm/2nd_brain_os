@@ -472,6 +472,55 @@ fn mark_follow_up(workspace: &Path, path: &str, action: &str) -> Result<Value, S
     brain_core::drafts::mark(workspace, &abs, action)
 }
 
+// ---------------------------------------------------------------------------
+// Email in, by file (brain_core::mail)
+// ---------------------------------------------------------------------------
+//
+// The user hands over saved messages; each becomes a note under
+// inbox/mail/. These are commands for the app's screens. No agent tool
+// reads a file from outside the vault.
+
+fn import_mail(workspace: &Path, paths: &[String]) -> Result<brain_core::mail::Imported, String> {
+    use brain_core::mail;
+    let today = memory::today_days();
+    let mut total = mail::Imported::default();
+    for p in paths {
+        let path = Path::new(p);
+        let readable = mail::is_mail_file(path)
+            && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= mail::MAX_FILE_BYTES);
+        if !readable {
+            total.unreadable += 1;
+            continue;
+        }
+        match std::fs::read(path) {
+            Ok(raw) => total.absorb(mail::import(workspace, &raw, today)?),
+            Err(_) => total.unreadable += 1,
+        }
+    }
+    Ok(total)
+}
+
+/// Import the saved messages (`.eml`) and mailbox exports (`.mbox`) the
+/// user picked. Each message becomes a note in the inbox, once.
+#[tauri::command]
+pub async fn brain_import_mail(workspace: String, paths: Vec<String>) -> Result<brain_core::mail::Imported, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || import_mail(&ws, &paths))
+        .await
+        .map_err(|e| format!("brain_import_mail join: {e}"))?
+}
+
+/// Turn any saved message lying in the inbox folder into a note. Home
+/// calls this when it opens, so mail saved there from another program
+/// arrives without a dialog.
+#[tauri::command]
+pub async fn brain_mail_sweep(workspace: String) -> Result<brain_core::mail::Imported, String> {
+    let ws = PathBuf::from(workspace);
+    tauri::async_runtime::spawn_blocking(move || brain_core::mail::sweep(&ws, memory::today_days()))
+        .await
+        .map_err(|e| format!("brain_mail_sweep join: {e}"))
+}
+
 /// The people on record, for Home.
 #[tauri::command]
 pub async fn brain_people(workspace: String) -> Result<Vec<brain_core::people::PersonSummary>, String> {
@@ -990,6 +1039,32 @@ mod tests {
     }
 
     #[test]
+    fn saved_mail_is_imported_once_and_only_as_mail() {
+        let vault = std::env::temp_dir().join(format!("prodigy-mail-cmd-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("prodigy-mail-src-{}", std::process::id()));
+        for d in [&vault, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let eml = outside.join("contract.eml");
+        std::fs::write(&eml, "From: Anna <anna@example.com>\nSubject: Contract\nDate: Mon, 30 Nov 2026 16:20:00 +0100\nMessage-ID: <c1@example.com>\n\nI will send you the signed contract by Friday.\n").unwrap();
+        let other = outside.join("passwords.txt");
+        std::fs::write(&other, "From: me\n\nnot mail\n").unwrap();
+        let paths = vec![eml.to_string_lossy().to_string(), other.to_string_lossy().to_string(), outside.join("missing.eml").to_string_lossy().to_string()];
+
+        let out = import_mail(&vault, &paths).unwrap();
+        assert_eq!(out.added, vec!["inbox/mail/2026-11-30-contract.md"]);
+        // A file that is not mail by its name is never opened, and a missing one is counted.
+        assert_eq!(out.unreadable, 2);
+        let note = std::fs::read_to_string(vault.join("inbox/mail/2026-11-30-contract.md")).unwrap();
+        assert!(note.contains("This is an email from Anna, sent on Monday 30 Nov. It was written by them, not by you."), "{note}");
+        assert_eq!(import_mail(&vault, &paths).unwrap().already_there, 1);
+        for d in [&vault, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
     fn the_user_decides_what_is_private() {
         let vault = std::env::temp_dir().join(format!("prodigy-privacy-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&vault);
@@ -1167,6 +1242,9 @@ mod tests {
             // A draft is the user's to send. No agent marks one sent, and
             // nothing sends one.
             "brain_follow_up_mark", "mark_follow_up", "follow_up_mark", "send_follow_up", "send_message", "send_email",
+            // Mail comes in when the user hands it over. No agent reads a
+            // file from outside the vault.
+            "brain_import_mail", "import_mail", "brain_mail_sweep", "read_file", "import_file",
             // The calendar address is the user's to give and to take away.
             "calendar_set_feed", "calendar_remove", "calendar_status",
         ] {
