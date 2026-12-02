@@ -1,0 +1,6 @@
+# pnpm 12 reads its settings here, not from package.json.
+overrides:
+  # One copy of the Tauri JS API, at the Rust core's minor version (2.12).
+  # Some plugins ask for 2.13; two copies break the types and Tauri's
+  # version check.
+  '@tauri-apps/api': 2.12.5
