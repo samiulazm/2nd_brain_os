@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "solomd-mcp"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "axum",
