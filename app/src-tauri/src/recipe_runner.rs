@@ -1209,6 +1209,31 @@ struct ResolvedAi {
     base_url: Option<String>,
 }
 
+/// The model a run uses when neither the recipe nor AI settings name one:
+/// the same default the settings screen offers for that provider
+/// (`app/src/lib/ai-providers.ts`). A provider that is not listed gets
+/// OpenAI's, which is what an OpenAI-compatible server is most often
+/// set up to answer to.
+fn fallback_model(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" | "claude" => "claude-sonnet-5-5",
+        "ollama" => "qwen2.5:7b",
+        "gemini" => "gemini-3.1-pro-preview",
+        "xai" => "grok-4.5",
+        "mistral" => "mistral-large-3",
+        "groq" => "llama-3.3-70b-versatile",
+        "deepseek" | "opencode-go" | "cheaper-inference" => "deepseek-v4-flash",
+        "qwen" => "qwen-plus",
+        "glm" => "glm-5.2",
+        "kimi" => "kimi-k3",
+        "volcengine" => "doubao-seed-2.1-pro",
+        "siliconflow" => "deepseek-ai/DeepSeek-V3",
+        "minimax" => "MiniMax-M3.1-Flash",
+        "atlascloud" => "deepseek-ai/deepseek-v4-flash",
+        _ => "gpt-5.6",
+    }
+}
+
 /// Decide the provider, model and endpoint for a recipe.
 ///
 ///   - a recipe that names a `provider:` gets exactly that, with its own
@@ -1235,11 +1260,7 @@ fn resolve_ai(recipe: &Recipe, default: Option<&DefaultAi>) -> ResolvedAi {
     } else {
         match default.filter(|d| from_settings && !d.model.trim().is_empty()) {
             Some(d) => d.model.trim().to_string(),
-            None => match canonical.as_str() {
-                "anthropic" | "claude" => "claude-sonnet-4-6".to_string(),
-                "ollama" => "qwen2.5:7b".to_string(),
-                _ => "gpt-4.1-mini".to_string(),
-            },
+            None => fallback_model(&canonical).to_string(),
         }
     };
     let base_url = recipe
@@ -1457,11 +1478,7 @@ async fn run_recipe_chat_loop(
     let model = {
         let m = meta_arc.lock().unwrap();
         if m.model.is_empty() {
-            match canonical_provider.as_str() {
-                "anthropic" | "claude" => "claude-sonnet-4-6".to_string(),
-                "ollama" => "qwen2.5:7b".to_string(),
-                _ => "gpt-4.1-mini".to_string(),
-            }
+            fallback_model(&canonical_provider).to_string()
         } else {
             m.model.clone()
         }
@@ -2197,7 +2214,7 @@ mod tests {
         // up another provider's model or endpoint.
         assert_eq!(
             run(&recipe("anthropic", "", None), Some(&chosen)),
-            ("anthropic".into(), "claude-sonnet-4-6".into(), None)
+            ("anthropic".into(), "claude-sonnet-5-5".into(), None)
         );
         assert_eq!(
             run(&recipe("local", "", None), Some(&chosen)),
@@ -2205,13 +2222,13 @@ mod tests {
         );
         assert_eq!(
             run(&recipe("openai", "", Some("http://127.0.0.1:8080/v1")), Some(&chosen)),
-            ("openai".into(), "gpt-4.1-mini".into(), Some("http://127.0.0.1:8080/v1".into()))
+            ("openai".into(), "gpt-5.6".into(), Some("http://127.0.0.1:8080/v1".into()))
         );
         // Nothing chosen yet (or an empty report): Anthropic, as before, so
         // the missing-key error names a provider.
         assert_eq!(
             run(&recipe("", "", None), None),
-            ("anthropic".into(), "claude-sonnet-4-6".into(), None)
+            ("anthropic".into(), "claude-sonnet-5-5".into(), None)
         );
         let blank = DefaultAi { provider: "  ".into(), model: "x".into(), base_url: None };
         assert_eq!(run(&recipe("", "", None), Some(&blank)).0, "anthropic");
@@ -2219,8 +2236,38 @@ mod tests {
         let no_model = DefaultAi { provider: "openai".into(), model: "".into(), base_url: None };
         assert_eq!(
             run(&recipe("", "", None), Some(&no_model)),
-            ("openai".into(), "gpt-4.1-mini".into(), None)
+            ("openai".into(), "gpt-5.6".into(), None)
         );
+    }
+
+    #[test]
+    fn fallback_models_match_the_settings_screen() {
+        // Each provider's fallback is the default the settings screen
+        // offers, so a recipe never sends one provider another's model.
+        let ts = include_str!("../../src/lib/ai-providers.ts");
+        let mut checked = 0;
+        let mut id: Option<String> = None;
+        for line in ts.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("id: '") {
+                id = rest.split('\'').next().map(str::to_string);
+            } else if let Some(rest) = line.strip_prefix("defaultModel: '") {
+                let model = rest.split('\'').next().unwrap_or("");
+                let Some(provider) = id.take() else { continue };
+                // Ollama runs a bigger model for agents than for the editor's
+                // quick actions; OpenAI-compatible servers and aggregators
+                // that route by name are left to the user.
+                if model.is_empty() || matches!(provider.as_str(), "ollama" | "openrouter") {
+                    continue;
+                }
+                assert_eq!(fallback_model(&provider), model, "provider {provider}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "only {checked} providers read from ai-providers.ts");
+        assert_eq!(fallback_model("claude"), "claude-sonnet-5-5");
+        assert_eq!(fallback_model("ollama"), "qwen2.5:7b");
+        assert_eq!(fallback_model("openai-compat"), "gpt-5.6");
     }
 
     #[test]

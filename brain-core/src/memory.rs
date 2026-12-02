@@ -1112,9 +1112,13 @@ fn reject_duplicate(workspace: &Path, kind: &str, title: &str, today: i64) -> Re
 /// it go. A sentence in a note is one promise. If it was filed once, it is
 /// recorded, and its status is the user's answer.
 ///
+/// A proposal the user dismissed from the review queue, or an item they
+/// took back with Undo (see `record_undone`), counts too: it is kept as a
+/// dismissed review note for exactly this reason.
+///
 /// Needs both a source and a quote; without them there is nothing to match
-/// on and the title check is all there is. A deleted note leaves no record,
-/// so it does not block.
+/// on and the title check is all there is. A note deleted by hand leaves no
+/// record, so it does not block.
 fn reject_refiled(
     workspace: &Path,
     kind: &str,
@@ -1142,7 +1146,77 @@ fn reject_refiled(
             ));
         }
     }
+    for (path, fm) in load_reviews(workspace) {
+        let dismissed = fm_str(&fm, "status").is_some_and(|s| s.eq_ignore_ascii_case("dismissed"));
+        if dismissed
+            && fm_str(&fm, "proposed").as_deref() == Some(kind)
+            && fm_str(&fm, "source_quote").is_some_and(|q| squash(&q) == wanted_quote)
+            && fm_str(&fm, "source").is_some_and(|s| source_key(workspace, &s) == wanted_source)
+        {
+            return Err(format!(
+                "already recorded from this sentence: {} (status: dismissed)",
+                rel_of(workspace, &path)
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Keep a record that the user took back an item an agent filed, so the
+/// same sentence is not filed again the next time its note changes.
+///
+/// `raw` is the item's note as it was before Undo removed it. The record
+/// is a review note marked `dismissed`, the same thing the user's own
+/// "Dismiss" leaves behind. Returns its path, or `None` when there is
+/// nothing to keep: not a commitment or opportunity, or no source and
+/// quote to recognise the sentence by.
+pub fn record_undone(workspace: &Path, raw: &str) -> Result<Option<String>, String> {
+    let (fm_raw, _) = workspace::split_front_matter(raw);
+    let Some(fm) = fm_raw.and_then(|f| serde_yaml::from_str::<Value>(&f).ok()) else {
+        return Ok(None);
+    };
+    let Some(kind) = fm_str(&fm, "type").map(|k| k.to_lowercase()) else {
+        return Ok(None);
+    };
+    if !matches!(kind.as_str(), "commitment" | "opportunity") {
+        return Ok(None);
+    }
+    let quote = fm_str(&fm, "source_quote").map(|q| clean_quote(&q)).filter(|q| !q.is_empty());
+    let source = fm_str(&fm, "source").filter(|s| !s.trim().is_empty());
+    let (Some(quote), Some(source)) = (quote, source) else {
+        return Ok(None);
+    };
+    let wanted_quote = squash(&quote);
+    let wanted_source = source_key(workspace, &source);
+    let already = load_reviews(workspace).into_iter().any(|(_, r)| {
+        fm_str(&r, "status").is_some_and(|s| s.eq_ignore_ascii_case("dismissed"))
+            && fm_str(&r, "proposed").as_deref() == Some(kind.as_str())
+            && fm_str(&r, "source_quote").is_some_and(|q| squash(&q) == wanted_quote)
+            && fm_str(&r, "source").is_some_and(|s| source_key(workspace, &s) == wanted_source)
+    });
+    if already {
+        return Ok(None);
+    }
+    let title = fm_str(&fm, "title").filter(|t| !t.trim().is_empty()).unwrap_or_else(|| quote.clone());
+    let today = format_date(today_days());
+    let mut head = format!(
+        "---\ntype: review\ntitle: {}\nstatus: dismissed\nproposed: {}\nreason: {}\ncreated: {}\nupdated: {}\nsource: {}\nsource_quote: {}\n",
+        yaml_str(&title),
+        kind,
+        yaml_str("undone by the user"),
+        today,
+        today,
+        yaml_str(&as_link(&source)),
+        yaml_str(&quote)
+    );
+    if let Some(origin) = fm_str(&fm, "origin") {
+        head.push_str(&format!("origin: {}\n", yaml_str(&origin)));
+    }
+    head.push_str("---\n\n");
+    let body = format!(
+        "{head}# {title}\n\n> {quote}\n\nFiled by an agent as a {kind} and taken back with Undo. Kept so the same sentence is not filed again.\n"
+    );
+    write_new(workspace, REVIEW_DIR, &slugify(&title), &body).map(Some)
 }
 
 /// Front-matter lines for a note an agent run filed: which run, and that
@@ -2334,6 +2408,79 @@ mod tests {
         set_status(&v, &v.join(&first.path), "done", None).unwrap();
         let again = create_commitment(&v, &promise("Send deck to Anna")).unwrap();
         assert_eq!(again.path, "brain/commitments/send-deck-to-anna-2.md");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn an_item_taken_back_is_not_filed_again() {
+        let v = vault("undone");
+        put(&v, "Daily/2026-12-01.md", "# Monday\n\nI'll send Anna the deck by Friday.\n");
+        let item = NewCommitment {
+            source: Some("Daily/2026-12-01.md"),
+            source_quote: Some("I'll send Anna the deck by Friday."),
+            origin: Some("run-1"),
+            ..promise("Send Anna the deck")
+        };
+        let first = create_commitment(&v, &item).unwrap();
+
+        // Undo removes the file; before it does, the record is kept.
+        let raw = std::fs::read_to_string(v.join(&first.path)).unwrap();
+        std::fs::remove_file(v.join(&first.path)).unwrap();
+        let kept = record_undone(&v, &raw).unwrap().expect("a record");
+        assert!(kept.starts_with("brain/review/"), "{kept}");
+        let note = std::fs::read_to_string(v.join(&kept)).unwrap();
+        assert!(note.contains("status: dismissed") && note.contains("undone by the user"), "{note}");
+        assert!(note.contains("origin: \"run-1\""), "{note}");
+
+        // The note changes, an agent reads it again: refused, and no new
+        // review item is asked for.
+        let err = create_commitment(&v, &item).unwrap_err();
+        assert!(err.contains("already recorded from this sentence") && err.contains("dismissed"), "{err}");
+        assert!(!refusal_is_reviewable(&err));
+        assert!(review_queue(&v, false).is_empty());
+
+        // Undoing a second copy keeps no second record.
+        assert_eq!(record_undone(&v, &raw).unwrap(), None);
+        // Something that is not an item, or has no sentence to match, keeps none.
+        assert_eq!(record_undone(&v, "---\ntype: brief\n---\n# Brief\n").unwrap(), None);
+        assert_eq!(
+            record_undone(&v, "---\ntype: commitment\ntitle: \"Call Ben\"\n---\n# Call Ben\n").unwrap(),
+            None
+        );
+
+        // A proposal the user dismissed from the review queue blocks the same way.
+        put(&v, "inbox/clip.md", "Applications for the founder grant close on 15 December.\n");
+        let args = serde_json::json!({
+            "title": "Apply for the founder grant",
+            "source": "inbox/clip.md",
+            "source_quote": "Applications for the founder grant close on 15 December.",
+            "deadline": "someday"
+        });
+        let review = file_review(
+            &v,
+            &NewReview { proposed: "opportunity", reason: "deadline is not a date", args: &args, origin: None },
+        )
+        .unwrap()
+        .unwrap();
+        resolve_review(&v, &v.join(&review), "dismiss").unwrap();
+        let err = create_opportunity(
+            &v,
+            &NewOpportunity {
+                title: "Founder grant",
+                deadline: None,
+                value: None,
+                effort: None,
+                goal: None,
+                why: None,
+                next_action: None,
+                source: Some("[[clip]]"),
+                source_quote: Some("applications for the founder grant close on 15 December."),
+                confidence: None,
+                origin: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains(&review) && err.contains("dismissed"), "{err}");
         let _ = std::fs::remove_dir_all(&v);
     }
 

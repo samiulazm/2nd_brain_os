@@ -59,7 +59,7 @@ The page **What the agents did** (bottom of Home) shows where your text went, wh
 | No brief in the morning | The app has to be running. Turn on "Start at login" in setup. |
 | An item that is not true | Press Wrong. It is counted, and it teaches you how far to trust the agent. |
 | The chat agent wants to write something | It shows what, and waits. Allow, or do not. You can switch the question off in Settings, AI. |
-| The agent wrote something you did not want | Open "What the agents did" and press Undo on that run. A note you edited since is left alone. |
+| The agent wrote something you did not want | Open "What the agents did" and press Undo on that run. A note you edited since is left alone. A promise or opportunity you undo is not filed again from the same sentence; the app keeps a small dismissed note in brain/review/ to remember it. |
 | A run stopped early | Every run has a time and a cost limit. The run's line says which one ended it. |
 
 ## Telling us how it went

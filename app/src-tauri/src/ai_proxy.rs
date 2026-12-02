@@ -585,7 +585,7 @@ pub async fn ai_verify_key(
             // Anthropic doesn't have a free /models endpoint — send a 1-token ping.
             let url = "https://api.anthropic.com/v1/messages";
             let body = serde_json::json!({
-                "model": "claude-haiku-4-5",
+                "model": "claude-haiku-5-5",
                 "max_tokens": 1,
                 "messages": [{"role":"user","content":"ping"}]
             });

@@ -439,6 +439,9 @@ pub struct UndoReport {
     pub restored: Vec<String>,
     /// Files left as they are, and why.
     pub skipped: Vec<Skipped>,
+    /// Records kept so that items taken back are not filed again
+    /// (dismissed review notes, vault-relative).
+    pub remembered: Vec<String>,
 }
 
 /// Read the journal of a finished run. Empty when the run wrote nothing.
@@ -506,7 +509,17 @@ pub fn undo(workspace: &Path, run_dir: &Path) -> Result<UndoReport, String> {
         }
         match (entry.action.as_str(), &entry.backup) {
             ("created", _) => match fs::remove_file(&file) {
-                Ok(()) => report.removed.push(entry.path.clone()),
+                Ok(()) => {
+                    report.removed.push(entry.path.clone());
+                    // A commitment or opportunity the user took back must
+                    // not be filed again from the same sentence. Failing to
+                    // keep that record does not stop the undo.
+                    if let Ok(text) = String::from_utf8(current.clone()) {
+                        if let Ok(Some(kept)) = brain_core::memory::record_undone(workspace, &text) {
+                            report.remembered.push(kept);
+                        }
+                    }
+                }
                 Err(e) => report.skipped.push(skip(&format!("could not delete: {e}"))),
             },
             ("modified", Some(backup)) => {

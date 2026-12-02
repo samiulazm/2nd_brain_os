@@ -181,6 +181,10 @@ only inside `brain/` and `inbox/`; a write anywhere else is refused. Every write
 the run folder, and **Undo** on the run in Settings → Recipes takes them back. There is no
 Accept or Reject step. `on-change` recipes must use this mode.
 
+A commitment or opportunity taken back with Undo leaves a review note marked `dismissed`
+(`brain/review/`), the same record the user's own Dismiss leaves. Either one stops the same
+sentence from the same note being filed again when an `on-change` recipe reads that note next.
+
 ### Recipes without tools
 
 A recipe does not have to call tools at all. Two fields let the app do the gathering and the

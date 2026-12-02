@@ -100,9 +100,9 @@ export const PROVIDERS: ProviderConfig[] = [
     id: 'anthropic',
     label: 'Anthropic Claude',
     apiFormat: 'anthropic',
-    defaultModel: 'claude-sonnet-4-6',
+    defaultModel: 'claude-sonnet-5-5',
     defaultBaseUrl: 'https://api.anthropic.com',
-    modelHint: 'claude-fable-5 · claude-opus-4-8 · claude-sonnet-4-6 · claude-haiku-4-5',
+    modelHint: 'claude-sonnet-5-5 · claude-opus-5-5 · claude-haiku-5-5 · claude-fable-5-2',
     signupUrl: 'https://console.anthropic.com/settings/keys',
   },
   {

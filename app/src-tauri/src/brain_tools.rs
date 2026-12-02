@@ -1070,6 +1070,22 @@ mod tests {
         let report = agent_zone::undo(&vault, &run_dir).unwrap();
         assert_eq!(report.removed.len(), 2, "{report:?}");
         assert!(!vault.join("brain/people/ben.md").exists());
+        // The commitment taken back is remembered, so the next read of the
+        // same note does not file it again.
+        assert_eq!(report.remembered.len(), 1, "{report:?}");
+        let again = agent_tools::dispatch_tool_inner(
+            &vault,
+            "create_commitment",
+            json!({
+                "title": "Ben will send the contract",
+                "person": "Ben",
+                "waiting": true,
+                "source": "Daily/2026-12-01.md",
+                "source_quote": "Ben said he will send the contract."
+            }),
+        )
+        .unwrap_err();
+        assert!(again.contains("already recorded from this sentence"), "{again}");
         let _ = std::fs::remove_dir_all(&vault);
     }
 
